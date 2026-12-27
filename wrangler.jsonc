@@ -1,0 +1,15 @@
+{
+  "name": "trainingsplan",
+  "main": "index.js",
+  "compatibility_date": "2026-12-01",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "fietselfstedentocht",
+      "database_id": "22b1973b-59f9-4b22-943b-116237370a6f"
+    }
+  ],
+  "triggers": {
+    "crons": ["0 2 * * *"]
+  }
+}
