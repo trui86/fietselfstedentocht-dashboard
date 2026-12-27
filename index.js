@@ -1,0 +1,1108 @@
+// Fietselfstedentocht-dashboard — Cloudflare Worker
+// Dashboard met cijfers, trends, categorieblokken (training, conditie,
+// gewicht, slaap), AI-coach, Strava-sync en opgevouwen detaillijsten.
+
+// ---------- Database-schema (wordt automatisch aangemaakt/controleerd) ----------
+
+let SCHEMA_KLAAR = false;
+
+async function ensureSchema(env) {
+  if (SCHEMA_KLAAR) return;
+  const stmts = [
+    'CREATE TABLE IF NOT EXISTS activities (id INTEGER PRIMARY KEY, datum_lokaal TEXT, naam TEXT, sporttype TEXT, ' +
+    'afstand_km REAL, fietstijd_uur REAL, gem_watt REAL, gem_hartslag REAL, hoogtemeters REAL, snelheid_km_u REAL, ' +
+    'woonwerk INTEGER DEFAULT 0, genegeerd INTEGER DEFAULT 0, notitie TEXT DEFAULT \'\', updated_at TEXT)',
+    'CREATE TABLE IF NOT EXISTS plan (id INTEGER PRIMARY KEY AUTOINCREMENT, datum TEXT, omschrijving TEXT, ' +
+    'type TEXT, geplande_km REAL, geplande_uur REAL, opmerking TEXT DEFAULT \'\')',
+    'CREATE TABLE IF NOT EXISTS gewicht (datum TEXT PRIMARY KEY, gewicht_kg REAL, notitie TEXT DEFAULT \'\')',
+    'CREATE TABLE IF NOT EXISTS slaap (datum TEXT PRIMARY KEY, uren REAL, bedtijd TEXT, notitie TEXT DEFAULT \'\')',
+    'CREATE TABLE IF NOT EXISTS strava_tokens (athlete_id INTEGER PRIMARY KEY, access_token TEXT, refresh_token TEXT, expires_at INTEGER)',
+    'CREATE TABLE IF NOT EXISTS garmin_tokens (email TEXT PRIMARY KEY, di_token TEXT, di_refresh_token TEXT, di_client_id TEXT, updated_at TEXT)',
+    'CREATE TABLE IF NOT EXISTS logo (id INTEGER PRIMARY KEY, mime TEXT, data TEXT)'
+  ];
+  try {
+    await env.DB.batch(stmts.map(function(q) { return env.DB.prepare(q); }));
+    SCHEMA_KLAAR = true;
+  } catch (e) { /* volgende request probeert opnieuw */ }
+}
+
+// ---------- Strava helpers ----------
+
+async function getAccessToken(env, db) {
+  const row = await db.prepare('SELECT * FROM strava_tokens').first();
+  if (!row) return null;
+  if (row.expires_at && row.expires_at > Math.floor(Date.now()/1000) + 60) return row.access_token;
+  const res = await fetch('https://www.strava.com/oauth/token', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      client_id: env.STRAVA_CLIENT_ID,
+      client_secret: env.STRAVA_CLIENT_SECRET,
+      grant_type: 'refresh_token',
+      refresh_token: row.refresh_token
+    })
+  });
+  if (!res.ok) throw new Error('Strava token refresh mislukt: ' + res.status);
+  const t = await res.json();
+  await db.prepare('UPDATE strava_tokens SET access_token=?, refresh_token=?, expires_at=? WHERE athlete_id=?')
+    .bind(t.access_token, t.refresh_token, t.expires_at, row.athlete_id).run();
+  return t.access_token;
+}
+
+async function fetchAllActivities(token, sinceEpoch) {
+  const acts = [];
+  let page = 1;
+  while (true) {
+    const url = 'https://www.strava.com/api/v3/athlete/activities?after=' + Math.floor(sinceEpoch) + '&per_page=200&page=' + page;
+    const res = await fetch(url, {headers: {Authorization: 'Bearer ' + token}});
+    if (!res.ok) throw new Error('Strava activities mislukt: ' + res.status);
+    const batch = await res.json();
+    if (!Array.isArray(batch) || batch.length === 0) break;
+    acts.push(...batch);
+    if (batch.length < 200) break;
+    page++;
+  }
+  return acts;
+}
+
+async function syncStrava(env) {
+  const db = env.DB;
+  const token = await getAccessToken(env, db);
+  if (!token) return {ok: false, melding: 'Nog geen Strava-verbinding. Open /auth om te koppelen.'};
+  // Sync vanaf 1 januari 2026; zet dit aan naar eigen voorkeur.
+  const sinceEpoch = Date.UTC(2026, 0, 1) / 1000;
+  const acts = (await fetchAllActivities(token, sinceEpoch))
+    .filter(a => a.sport_type === 'Ride' || a.sport_type === 'VirtualRide' || a.type === 'Ride' || a.type === 'VirtualRide');
+  for (const a of acts) {
+    const duur = (a.moving_time || 0) / 3600;
+    const afstand = (a.distance || 0) / 1000;
+    await db.prepare(
+      'INSERT INTO activities (id, datum_lokaal, naam, sporttype, afstand_km, fietstijd_uur, ' +
+      'gem_watt, gem_hartslag, hoogtemeters, snelheid_km_u, woonwerk, updated_at) ' +
+      'VALUES (?,?,?,?,?,?,?,?,?,?,0,datetime(\'now\')) ' +
+      'ON CONFLICT(id) DO UPDATE SET ' +
+      'datum_lokaal=excluded.datum_lokaal, naam=excluded.naam, sporttype=excluded.sporttype, ' +
+      'afstand_km=excluded.afstand_km, fietstijd_uur=excluded.fietstijd_uur, ' +
+      'gem_watt=excluded.gem_watt, gem_hartslag=excluded.gem_hartslag, ' +
+      'hoogtemeters=excluded.hoogtemeters, snelheid_km_u=excluded.snelheid_km_u, ' +
+      'updated_at=datetime(\'now\')'
+    ).bind(
+      a.id, a.start_date_local ? a.start_date_local.slice(0,10) : null, a.name,
+      a.sport_type || a.type, afstand, duur,
+      a.average_watts ?? null, a.average_heartrate ?? null,
+      a.total_elevation_gain ?? null,
+      duur > 0 ? afstand / duur : null
+    ).run();
+  }
+  return {ok: true, aantal: acts.length};
+}
+
+
+
+// ---------- Garmin Connect (officieuze koppeling) ----------
+
+const GARMIN_SSO = 'https://sso.garmin.com';
+const GARMIN_IOS_SERVICE = 'https://mobile.integration.garmin.com/gcm/ios';
+const GARMIN_IOS_CLIENT = 'GCM_IOS_DARK';
+const GARMIN_IOS_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148';
+const GARMIN_DI_URL = 'https://diauth.garmin.com/di-oauth2-service/oauth/token';
+const GARMIN_DI_GRANT = 'https://connectapi.garmin.com/di-oauth2-service/oauth/grant/service_ticket';
+const GARMIN_DI_CLIENTS = ['GARMIN_CONNECT_MOBILE_ANDROID_DI_2025Q2', 'GARMIN_CONNECT_MOBILE_ANDROID_DI_2024Q4', 'GARMIN_CONNECT_MOBILE_ANDROID_DI', 'GARMIN_CONNECT_MOBILE_IOS_DI'];
+const GARMIN_API_UA = 'GCM-Android-5.23';
+
+function garminWacht(ms) { return new Promise(function(r) { setTimeout(r, ms); }); }
+
+function garminCookies(res) {
+  let lijst = [];
+  try { lijst = res.headers.getSetCookie ? res.headers.getSetCookie() : []; } catch (e) { lijst = []; }
+  if (!lijst.length) { const c = res.headers.get('set-cookie'); if (c) lijst = c.split(/,(?=[^;]+=)/); }
+  return lijst.map(function(c) { return c.split(';')[0]; }).join('; ');
+}
+
+async function garminLogin(env, email, wachtwoord) {
+  const signinUrl = GARMIN_SSO + '/mobile/sso/en_US/sign-in?clientId=' + GARMIN_IOS_CLIENT + '&service=' + encodeURIComponent(GARMIN_IOS_SERVICE);
+  const page = await fetch(signinUrl, { headers: {
+    'User-Agent': GARMIN_IOS_UA,
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9'
+  }});
+  if (page.status === 403) return {ok: false, melding: 'Garmin blokkeerde de inlogpagina (403, anti-bot). Probeer het over een uur opnieuw.'};
+  if (page.status === 429) return {ok: false, melding: 'Garmin tempo-limiet (429). Wacht 10 minuten en probeer opnieuw.'};
+  const cookie = garminCookies(page);
+  await garminWacht(3000);
+  const res = await fetch(GARMIN_SSO + '/mobile/api/login?clientId=' + GARMIN_IOS_CLIENT + '&locale=en-US&service=' + encodeURIComponent(GARMIN_IOS_SERVICE), {
+    method: 'POST',
+    headers: {
+      'User-Agent': GARMIN_IOS_UA,
+      'Accept': 'application/json, text/plain, */*',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'Content-Type': 'application/json',
+      'Origin': GARMIN_SSO,
+      'Referer': signinUrl,
+      'Cookie': cookie
+    },
+    body: JSON.stringify({ username: email, password: wachtwoord, rememberMe: true, captchaToken: '' })
+  });
+  if (res.status === 403) return {ok: false, melding: 'Garmin blokkeerde de login (403, anti-bot). Stuur me dit nummer even, dan kijken we verder.'};
+  if (res.status === 429) return {ok: false, melding: 'Garmin tempo-limiet (429). Wacht 10 minuten en probeer opnieuw.'};
+  let data = null;
+  try { data = await res.json(); } catch (e) { return {ok: false, melding: 'Onverwacht antwoord van Garmin (HTTP ' + res.status + ').'}; }
+  const type = data && data.responseStatus ? data.responseStatus.type : null;
+  if (type === 'MFA_REQUIRED') return {ok: false, melding: 'Je Garmin-account heeft tweestapsverificatie aanstaan. Stuur me even een bericht, dan voeg ik de code-stap toe.'};
+  if (type === 'INVALID_USERNAME_PASSWORD') return {ok: false, melding: 'E-mailadres of wachtwoord onjuist.'};
+  if (type !== 'SUCCESSFUL' || !data.serviceTicketId) return {ok: false, melding: 'Inloggen mislukt (' + (type || 'HTTP ' + res.status) + '). Stuur me dit even door.'};
+
+  let laatste = null;
+  for (const cid of GARMIN_DI_CLIENTS) {
+    const r = await fetch(GARMIN_DI_URL, {
+      method: 'POST',
+      headers: {
+        'User-Agent': GARMIN_API_UA,
+        'Authorization': 'Basic ' + btoa(cid + ':'),
+        'Accept': 'application/json,text/html;q=0.9,*/*;q=0.8',
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Cache-Control': 'no-cache'
+      },
+      body: 'client_id=' + encodeURIComponent(cid) + '&service_ticket=' + encodeURIComponent(data.serviceTicketId) +
+            '&grant_type=' + encodeURIComponent(GARMIN_DI_GRANT) + '&service_url=' + encodeURIComponent(GARMIN_IOS_SERVICE)
+    });
+    laatste = r.status;
+    if (r.ok) {
+      const t = await r.json().catch(function() { return null; });
+      if (t && t.access_token) {
+        await env.DB.prepare(
+          'INSERT INTO garmin_tokens (email, di_token, di_refresh_token, di_client_id, updated_at) VALUES (?,?,?,?,datetime(\'now\')) ' +
+          'ON CONFLICT(email) DO UPDATE SET di_token=excluded.di_token, di_refresh_token=excluded.di_refresh_token, ' +
+          'di_client_id=excluded.di_client_id, updated_at=datetime(\'now\')'
+        ).bind(email, t.access_token, t.refresh_token || '', cid).run();
+        return {ok: true};
+      }
+    }
+  }
+  return {ok: false, melding: 'Login gelukt, maar de token-uitwisseling mislukte (HTTP ' + laatste + '). Stuur me dit nummer even.'};
+}
+
+async function garminVervers(env, row) {
+  if (!row.di_refresh_token) return false;
+  const r = await fetch(GARMIN_DI_URL, {
+    method: 'POST',
+    headers: {
+      'User-Agent': GARMIN_API_UA,
+      'Authorization': 'Basic ' + btoa(row.di_client_id + ':'),
+      'Accept': 'application/json',
+      'Content-Type': 'application/x-www-form-urlencoded'
+    },
+    body: 'grant_type=refresh_token&client_id=' + encodeURIComponent(row.di_client_id) + '&refresh_token=' + encodeURIComponent(row.di_refresh_token)
+  });
+  if (!r.ok) return false;
+  const t = await r.json().catch(function() { return null; });
+  if (!t || !t.access_token) return false;
+  await env.DB.prepare('UPDATE garmin_tokens SET di_token=?, di_refresh_token=? WHERE email=?')
+    .bind(t.access_token, t.refresh_token || row.di_refresh_token, row.email).run();
+  return true;
+}
+
+async function garminApiGet(env, path, opnieuw) {
+  let row = null;
+  try { row = await env.DB.prepare('SELECT * FROM garmin_tokens LIMIT 1').first(); } catch (e) { return {ok: false, melding: 'Garmin-tabel bestaat nog niet. Draai eerst de CREATE TABLE in de D1-console.'}; }
+  if (!row) return {ok: false, melding: 'Garmin nog niet gekoppeld.'};
+  const res = await fetch('https://connectapi.garmin.com' + path, { headers: {
+    'User-Agent': GARMIN_API_UA,
+    'Authorization': 'Bearer ' + row.di_token,
+    'Accept': 'application/json',
+    'Accept-Language': 'en-US,en;q=0.9'
+  }});
+  if (res.status === 401 && !opnieuw) {
+    if (await garminVervers(env, row)) return garminApiGet(env, path, true);
+  }
+  if (!res.ok) return {ok: false, melding: 'Garmin API HTTP ' + res.status + ' voor ' + path};
+  return {ok: true, data: await res.json().catch(function() { return null; })};
+}
+
+function garminZoek(obj, key) {
+  if (!obj || typeof obj !== 'object') return null;
+  if (key in obj) return obj[key];
+  for (const k of Object.keys(obj)) {
+    const v = garminZoek(obj[k], key);
+    if (v != null) return v;
+  }
+  return null;
+}
+
+async function syncGarmin(env) {
+  const dagen = [];
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(Date.now() - i * 86400000);
+    dagen.push(d.toISOString().slice(0, 10));
+  }
+  let slaapN = 0, gewichtN = 0, fouten = [];
+  for (const dag of dagen) {
+    const sl = await garminApiGet(env, '/wellness-service/sleep/daily/' + dag);
+    if (sl.ok && sl.data) {
+      const sec = garminZoek(sl.data, 'sleepTimeSeconds');
+      if (sec > 0) {
+        const uren = Math.round(sec / 360) / 10;
+        const startMs = garminZoek(sl.data, 'sleepStartTimestampGMT');
+        let bedtijd = '';
+        if (startMs) {
+          try { bedtijd = new Intl.DateTimeFormat('nl-NL', {hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Amsterdam'}).format(new Date(startMs)); } catch (e) { bedtijd = ''; }
+        }
+        await env.DB.prepare(
+          'INSERT INTO slaap (datum, uren, bedtijd, notitie) VALUES (?,?,?,\'Garmin-sync\') ' +
+          'ON CONFLICT(datum) DO UPDATE SET uren=excluded.uren, bedtijd=excluded.bedtijd, notitie=\'Garmin-sync\' ' +
+          'WHERE slaap.notitie LIKE \'Garmin%\''
+        ).bind(dag, uren, bedtijd).run();
+        slaapN++;
+      }
+    } else if (!sl.ok) {
+      fouten.push('slaap ' + dag.slice(5) + ': ' + sl.melding);
+    }
+  }
+  const gw = await garminApiGet(env, '/weight-service/weight/dateRange?startDate=' + dagen[0] + '&endDate=' + dagen[6]);
+  if (gw.ok && gw.data) {
+    const lijst = garminZoek(gw.data, 'dailyWeightSummaries') || [];
+    for (const s of (Array.isArray(lijst) ? lijst : [])) {
+      const datum = s.calendarDate || s.date;
+      const kg = s.weight != null ? s.weight : garminZoek(s, 'weight');
+      if (datum && kg) {
+        await env.DB.prepare(
+          'INSERT INTO gewicht (datum, gewicht_kg, notitie) VALUES (?,?,\'Garmin-sync\') ' +
+          'ON CONFLICT(datum) DO UPDATE SET gewicht_kg=excluded.gewicht_kg, notitie=\'Garmin-sync\' ' +
+          'WHERE gewicht.notitie LIKE \'Garmin%\''
+        ).bind(datum, kg).run();
+        gewichtN++;
+      }
+    }
+  } else if (!gw.ok) {
+    fouten.push('gewicht: ' + gw.melding);
+  }
+  return {ok: slaapN > 0 || gewichtN > 0, slaap: slaapN, gewicht: gewichtN, melding: fouten.join(' | ').slice(0, 300)};
+}
+
+// ---------- API ----------
+
+async function handleApi(request, env, url) {
+  const db = env.DB;
+  const path = url.pathname;
+
+  if (path === '/api/dashboard') {
+    const tot = await db.prepare(
+      'SELECT COUNT(*) aantal, COALESCE(SUM(afstand_km),0) km, COALESCE(SUM(fietstijd_uur),0) uur ' +
+      'FROM activities WHERE genegeerd=0'
+    ).first();
+    const per = (van, totD) => db.prepare(
+      'SELECT COUNT(*) aantal, COALESCE(SUM(afstand_km),0) km, COALESCE(SUM(fietstijd_uur),0) uur ' +
+      'FROM activities WHERE genegeerd=0 AND datum_lokaal >= date(\'now\',' + van + ') AND datum_lokaal < date(\'now\',' + totD + ')'
+    ).first();
+    const week = await per('\'-6 day\'', '\'+1 day\'');
+    const vweek = await per('\'-13 day\'', '\'-6 day\'');
+    const maand = await per('\'-29 day\'', '\'+1 day\'');
+    const vmaand = await per('\'-59 day\'', '\'-29 day\'');
+    const jaar = await per('\'-364 day\'', '\'+1 day\'');
+    const planweek = await db.prepare(
+      'SELECT COALESCE(SUM(geplande_km),0) km FROM plan WHERE datum >= date(\'now\',\'-6 day\') AND datum <= date(\'now\')'
+    ).first();
+    const conditie = await db.prepare(
+      'SELECT AVG(snelheid_km_u) snelheid, AVG(gem_watt) watt, MAX(afstand_km) langste ' +
+      'FROM activities WHERE genegeerd=0 AND woonwerk=0 AND sporttype IN (\'Ride\',\'VirtualRide\',\'Gravel\',\'MountainBikeRide\') ' +
+      'AND datum_lokaal >= date(\'now\',\'-29 day\')'
+    ).first();
+    const snelreeks = await db.prepare(
+      'SELECT datum_lokaal, snelheid_km_u FROM activities ' +
+      'WHERE genegeerd=0 AND woonwerk=0 AND sporttype IN (\'Ride\',\'VirtualRide\',\'Gravel\',\'MountainBikeRide\') ' +
+      'AND snelheid_km_u IS NOT NULL AND datum_lokaal >= date(\'now\',\'-89 day\') ' +
+      'ORDER BY datum_lokaal DESC LIMIT 15'
+    ).all();
+    const gw = await db.prepare('SELECT datum, gewicht_kg FROM gewicht ORDER BY datum DESC LIMIT 30').all();
+    const g7 = await db.prepare('SELECT gewicht_kg FROM gewicht WHERE datum <= date(\'now\',\'-6 day\') ORDER BY datum DESC LIMIT 1').first();
+    const g30 = await db.prepare('SELECT gewicht_kg FROM gewicht WHERE datum <= date(\'now\',\'-27 day\') ORDER BY datum DESC LIMIT 1').first();
+    const sl = await db.prepare('SELECT AVG(uren) gem, MAX(bedtijd) laatst FROM (SELECT uren, bedtijd FROM slaap ORDER BY datum DESC LIMIT 7)').first();
+    const komende = await db.prepare(
+      'SELECT datum, omschrijving, type, geplande_km, geplande_uur FROM plan WHERE datum > date(\'now\') ORDER BY datum LIMIT 3'
+    ).all();
+    return json({
+      totaal: {aantal: tot.aantal, km: tot.km, uur: tot.uur, snelheid: tot.uur > 0 ? tot.km / tot.uur : 0},
+      week: {km: week.km, uur: week.uur, aantal: week.aantal, delta: week.km - vweek.km},
+      maand: {km: maand.km, uur: maand.uur, aantal: maand.aantal, delta: maand.km - vmaand.km},
+      jaar: {km: jaar.km, uur: jaar.uur, aantal: jaar.aantal},
+      planweek_km: planweek.km,
+      conditie: {
+        snelheid: conditie.snelheid,
+        watt: conditie.watt,
+        langste: conditie.langste,
+        reeks: snelreeks.results.slice().reverse()
+      },
+      gewicht: {
+        nu: gw.results.length ? gw.results[0].gewicht_kg : null,
+        delta7: gw.results.length && g7 ? gw.results[0].gewicht_kg - g7.gewicht_kg : null,
+        delta30: gw.results.length && g30 ? gw.results[0].gewicht_kg - g30.gewicht_kg : null,
+        reeks: gw.results.slice().reverse()
+      },
+      slaap: {gem7: sl ? sl.gem : null, laatst: sl ? sl.laatst : null},
+      komende: komende.results
+    });
+  }
+
+  if (path === '/api/activities') {
+    const result = await db.prepare('SELECT * FROM activities ORDER BY datum_lokaal DESC').all();
+    return json(result.results);
+  }
+
+  if (path === '/api/plan') {
+    const result = await db.prepare('SELECT * FROM plan ORDER BY datum').all();
+    return json(result.results);
+  }
+
+  // Acties op activiteiten (bewerken / negeren / woon-werk)
+  if (request.method === 'POST' && path === '/api/activiteit') {
+    const b = await request.json();
+    if (b.actie === 'negeren' || b.actie === 'activeren') {
+      await db.prepare('UPDATE activities SET genegeerd=? WHERE id=?')
+        .bind(b.actie === 'negeren' ? 1 : 0, b.id).run();
+      return json({ok: true});
+    }
+    if (b.actie === 'woonwerk') {
+      await db.prepare('UPDATE activities SET woonwerk = CASE woonwerk WHEN 1 THEN 0 ELSE 1 END WHERE id=?')
+        .bind(b.id).run();
+      return json({ok: true});
+    }
+    if (b.actie === 'notitie') {
+      await db.prepare('UPDATE activities SET notitie=? WHERE id=?').bind(b.notitie || '', b.id).run();
+      return json({ok: true});
+    }
+    return json({ok: false, melding: 'Onbekende actie'}, 400);
+  }
+
+  // Trainingsschema-regels toevoegen / bewerken / verwijderen
+  if (request.method === 'POST' && path === '/api/plan') {
+    const b = await request.json();
+    if (b.actie === 'verwijder') {
+      await db.prepare('DELETE FROM plan WHERE id=?').bind(b.id).run();
+      return json({ok: true});
+    }
+    if (b.actie === 'opslaan') {
+      if (b.id) {
+        await db.prepare('UPDATE plan SET datum=?, omschrijving=?, type=?, geplande_km=?, geplande_uur=?, opmerking=? WHERE id=?')
+          .bind(b.datum, b.omschrijving, b.type, +b.geplande_km || 0, +b.geplande_uur || 0, b.opmerking || '', b.id).run();
+      } else {
+        await db.prepare('INSERT INTO plan (datum, omschrijving, type, geplande_km, geplande_uur, opmerking) VALUES (?,?,?,?,?,?)')
+          .bind(b.datum, b.omschrijving, b.type, +b.geplande_km || 0, +b.geplande_uur || 0, b.opmerking || '').run();
+      }
+      return json({ok: true});
+    }
+    return json({ok: false}, 400);
+  }
+
+  // Gewicht: uitlezen en opslaan
+  if (path === '/api/gewicht') {
+    if (request.method === 'POST') {
+      const b = await request.json();
+      if (b.actie === 'verwijder') {
+        await db.prepare('DELETE FROM gewicht WHERE datum=?').bind(b.datum).run();
+        return json({ok: true});
+      }
+      await db.prepare(
+        'INSERT INTO gewicht (datum, gewicht_kg, notitie) VALUES (?,?,?) ' +
+        'ON CONFLICT(datum) DO UPDATE SET gewicht_kg=excluded.gewicht_kg, notitie=excluded.notitie'
+      ).bind(b.datum, +b.gewicht_kg, b.notitie || '').run();
+      return json({ok: true});
+    }
+    const result = await db.prepare('SELECT * FROM gewicht ORDER BY datum DESC').all();
+    return json(result.results);
+  }
+
+  // Slaap: uitlezen en opslaan (Garmin heeft geen persoonlijke API, dus handmatig)
+  if (path === '/api/slaap') {
+    if (request.method === 'POST') {
+      const b = await request.json();
+      if (b.actie === 'verwijder') {
+        await db.prepare('DELETE FROM slaap WHERE datum=?').bind(b.datum).run();
+        return json({ok: true});
+      }
+      await db.prepare(
+        'INSERT INTO slaap (datum, uren, bedtijd, notitie) VALUES (?,?,?,?) ' +
+        'ON CONFLICT(datum) DO UPDATE SET uren=excluded.uren, bedtijd=excluded.bedtijd, notitie=excluded.notitie'
+      ).bind(b.datum, +b.uren || 0, b.bedtijd || '', b.notitie || '').run();
+      return json({ok: true});
+    }
+    const result = await db.prepare('SELECT * FROM slaap ORDER BY datum DESC').all();
+    return json(result.results);
+  }
+
+  // Coach: wekelijkse analyse via Mistral API
+  if (request.method === 'POST' && path === '/api/coach') {
+    if (!env.MISTRAL_API_KEY) {
+      return json({ok: false, melding: 'Voeg eerst een secret MISTRAL_API_KEY toe (van console.mistral.ai).'});
+    }
+    const activiteiten = await db.prepare(
+      'SELECT datum_lokaal, naam, afstand_km, fietstijd_uur, gem_watt, gem_hartslag, snelheid_km_u ' +
+      'FROM activities WHERE genegeerd = 0 ORDER BY datum_lokaal DESC LIMIT 40'
+    ).all();
+    const gewicht = await db.prepare('SELECT datum, gewicht_kg FROM gewicht ORDER BY datum DESC LIMIT 14').all();
+    const slaap = await db.prepare('SELECT datum, uren, bedtijd FROM slaap ORDER BY datum DESC LIMIT 14').all();
+    const schema = await db.prepare(
+      'SELECT datum, omschrijving, type, geplande_km FROM plan WHERE datum >= date(\'now\') ORDER BY datum LIMIT 10'
+    ).all();
+
+    const regels = [
+      'Athlete-gegevens:', '- Doel: Fietselfstedentocht op 17 mei 2027, 235 km, gemiddeld 28 km/u.',
+      '- Traint 3x per week: dinsdag kwaliteit, donderdag herstel, zondag lange rit.',
+      '- Slaap registratie (datum, uren, bedtijd): ' + slaap.results.map(s => s.datum + ' ' + s.uren + 'u ' + s.bedtijd).join('; '),
+      '- Gewicht (datum, kg): ' + gewicht.results.map(g => g.datum + ' ' + g.gewicht_kg).join('; '),
+      '- Ritten (recentste eerst): ' + activiteiten.results.map(a =>
+        a.datum_lokaal + ' ' + Math.round(a.afstand_km) + 'km ' + Math.round(a.fietstijd_uur*10)/10 + 'u ' +
+        Math.round(a.snelheid_km_u) + 'km/u' + (a.gem_watt ? ' ' + Math.round(a.gem_watt) + 'W' : '') + (a.gem_hartslag ? ' ' + Math.round(a.gem_hartslag) + 'bpm' : '')
+      ).join('; '),
+      '- Komende trainingen: ' + schema.results.map(p => p.datum + ' ' + p.type + ' ' + p.geplande_km + 'km').join('; ')
+    ].join('\n');
+
+    const aiRes = await fetch('https://api.mistral.ai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + env.MISTRAL_API_KEY
+      },
+      body: JSON.stringify({
+        model: 'mistral-small-latest',
+        messages: [
+          {role: 'system', content: 'Je bent een Nederlandstalige persoonlijke fietscoach voor Ronald (geboren oktober 1996, 1.96 m, ongeveer 97 kg en wil afvallen richting 88-90 kg, rustpols 56, woont in Giessen, getrouwd, twee kinderen, biljart op donderdagavond, zoon voetbalt op zaterdag). Hij heeft een vermogensmeter op de fiets en een smarttrainer, dus wattages zijn betrouwbaar; zijn FTP is nog niet getest (FTP-test gepland rond 19 januari en hertest rond 16 maart). Hij bereidt zich voor op de Fietselfstedentocht 2027: 235 km op 17 mei 2027 met als doel gemiddeld 28 km/u, traint 3x per week (dinsdag kwaliteit, donderdag herstel, zondag lange rit). Analyseer zijn gegevens en antwoord UITSLUITEND met geldige JSON (geen markdown, geen uitleg eromheen) met precies deze structuur: {"samenvatting": "korte algemene beoordeling van 1-2 zinnen", "blokken": [{"categorie": "training", "tekst": "analyse van zijn training en prestaties", "aanbeveling": "een concrete actie voor de komende week"}, {"categorie": "conditie", "tekst": "analyse van conditie, snelheid, vermogen en richting 28 km/u", "aanbeveling": "een concrete actie"}, {"categorie": "voeding", "tekst": "analyse van gewicht en voeding richting 88-90 kg", "aanbeveling": "een concrete actie"}, {"categorie": "slaap", "tekst": "analyse van slaapduur en bedtijd (hij gaat vaak te laat naar bed)", "aanbeveling": "een concrete actie"}], "slot": "korte motiverende afsluiter van 1 zin"}. De categorieen zijn altijd precies training, conditie, voeding en slaap in deze volgorde. Houd elke tekst maximaal 45 woorden en elke aanbeveling maximaal 25 woorden. Baseer alles op de gegeven gegevens, geen verzonnen cijfers.'},
+          {role: 'user', content: regels}
+        ],
+        max_tokens: 900,
+        response_format: {type: 'json_object'}
+      })
+    });
+    if (!aiRes.ok) {
+      return json({ok: false, melding: 'Mistral API fout: ' + aiRes.status + '. Controleer de MISTRAL_API_KEY.'});
+    }
+    const ai = await aiRes.json();
+    let tekst = ai.choices && ai.choices[0] && ai.choices[0].message ? ai.choices[0].message.content : '';
+    let geparseerd = null;
+    try {
+      geparseerd = JSON.parse(tekst.replace(/^```(json)?\s*/i, '').replace(/\s*```$/, ''));
+    } catch (e) { geparseerd = null; }
+    if (geparseerd && Array.isArray(geparseerd.blokken)) {
+      return json({ok: true, samenvatting: geparseerd.samenvatting || '', blokken: geparseerd.blokken, slot: geparseerd.slot || ''});
+    }
+    return json({ok: true, tekst: tekst});
+  }
+
+  // Handmatige synchronisatie + status
+  if (path === '/api/sync') {
+    if (request.method === 'POST') {
+      const r = await syncStrava(env);
+      return json(r);
+    }
+    const row = await db.prepare('SELECT COUNT(*) n FROM activities').first();
+    const tok = await db.prepare('SELECT athlete_id, expires_at FROM strava_tokens').first();
+    return json({activiteiten: row.n, gekoppeld: !!tok, token_verloopt: tok ? tok.expires_at : null});
+  }
+
+  // Garmin: verbinden, synchroniseren en status
+  if (request.method === 'POST' && path === '/api/garmin/login') {
+    const b = await request.json();
+    if (!b.email || !b.password) return json({ok: false, melding: 'Vul e-mailadres en wachtwoord in.'});
+    const r = await garminLogin(env, b.email, b.password);
+    if (r.ok) {
+      const s = await syncGarmin(env);
+      return json({ok: true, melding: 'Verbonden. Direct gesynchroniseerd: ' + s.slaap + ' nachten slaap, ' + s.gewicht + ' gewichtsmetingen.'});
+    }
+    return json(r);
+  }
+  if (path === '/api/garmin/sync') {
+    if (request.method === 'POST') {
+      const s = await syncGarmin(env);
+      return json(s);
+    }
+    let row = null;
+    try { row = await db.prepare('SELECT email, updated_at FROM garmin_tokens LIMIT 1').first(); } catch (e) { row = null; }
+    return json({gekoppeld: !!row, email: row ? row.email : null, laatste_sync: row ? row.updated_at : null});
+  }
+
+  // Logo uploaden (wordt in de D1-tabel logo opgeslagen)
+  if (request.method === 'POST' && path === '/api/logo') {
+    const b = await request.json();
+    if (!b.data) return json({ok: false, melding: 'Kies eerst een afbeelding.'});
+    if ((b.data || '').length > 400000) return json({ok: false, melding: 'Afbeelding te groot (max ca. 300 KB). Verklein hem eerst.'});
+    await db.prepare(
+      'INSERT INTO logo (id, mime, data) VALUES (1,?,?) ' +
+      'ON CONFLICT(id) DO UPDATE SET mime=excluded.mime, data=excluded.data'
+    ).bind(b.mime || 'image/jpeg', b.data).run();
+    return json({ok: true});
+  }
+
+  return json({ok: false, melding: 'Onbekend endpoint'}, 404);
+}
+
+function json(obj, status) {
+  return new Response(JSON.stringify(obj), {
+    status: status || 200,
+    headers: {'Content-Type': 'application/json; charset=utf-8'}
+  });
+}
+
+// ---------- Logo uit D1 ----------
+
+async function serveerLogo(env) {
+  let row = null;
+  try { row = await env.DB.prepare('SELECT mime, data FROM logo WHERE id=1').first(); } catch (e) { row = null; }
+  if (!row || !row.data) return new Response('', {status: 404});
+  const bytes = Uint8Array.from(atob(row.data), function(c) { return c.charCodeAt(0); });
+  return new Response(bytes, {headers: {
+    'Content-Type': row.mime || 'image/jpeg',
+    'Cache-Control': 'public, max-age=86400'
+  }});
+}
+
+// ---------- OAuth ----------
+
+async function handleAuth(request, env, url) {
+  const redirectUri = url.origin + '/auth';
+  const code = url.searchParams.get('code');
+  if (!code) {
+    const authUrl = 'https://www.strava.com/oauth/authorize?client_id=' + env.STRAVA_CLIENT_ID +
+      '&response_type=code&redirect_uri=' + encodeURIComponent(redirectUri) +
+      '&approval_prompt=force&scope=read_all,profile:read_all,activity:read_all';
+    return Response.redirect(authUrl, 302);
+  }
+  const res = await fetch('https://www.strava.com/oauth/token', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      client_id: env.STRAVA_CLIENT_ID,
+      client_secret: env.STRAVA_CLIENT_SECRET,
+      code: code, grant_type: 'authorization_code'
+    })
+  });
+  if (!res.ok) return new Response('Strava-koppeling mislukt: ' + res.status, {status: 502});
+  const t = await res.json();
+  await env.DB.prepare(
+    'INSERT INTO strava_tokens (athlete_id, access_token, refresh_token, expires_at) VALUES (?,?,?,?) ' +
+    'ON CONFLICT(athlete_id) DO UPDATE SET access_token=excluded.access_token, ' +
+    'refresh_token=excluded.refresh_token, expires_at=excluded.expires_at'
+  ).bind(t.athlete.id, t.access_token, t.refresh_token, t.expires_at).run();
+  await syncStrava(env);
+  return Response.redirect(url.origin + '/', 302);
+}
+
+// ---------- Dashboard (mobiel) ----------
+
+const CSS = [
+  ':root{color-scheme:light}',
+  '*{box-sizing:border-box}',
+  'body{font-family:-apple-system,system-ui,sans-serif;margin:0;background:#f4f7fb;color:#1e293b;padding-bottom:calc(50px + env(safe-area-inset-bottom))}',
+  'header{position:sticky;top:0;background:#0f172a;padding:12px 16px;z-index:5;color:#fff;box-shadow:0 2px 10px rgba(2,6,23,.30);display:flex;align-items:center;gap:12px}',
+  'header img{width:46px;height:46px;border-radius:10px;object-fit:cover}',
+  'header h1{font-size:20px;margin:0;font-weight:800;letter-spacing:.02em}',
+  'main{padding:14px;max-width:760px;margin:0 auto}',
+  '.hero{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:12px}',
+  '.kpi{background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:14px;box-shadow:0 1px 4px rgba(30,41,59,.06)}',
+  '.kpi .v{font-size:26px;font-weight:800;color:#2563eb;line-height:1.1}',
+  '.kpi .l{font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:.05em;margin-top:3px}',
+  '.banner{background:linear-gradient(135deg,#2563eb,#60a5fa);color:#ffffff;border-radius:16px;padding:16px;margin-bottom:12px;box-shadow:0 4px 14px rgba(37,99,235,.25)}',
+  '.banner h3{margin:0 0 6px;font-size:15px}',
+  '.banner .t{font-size:13px;opacity:.92}',
+  '.balk{height:10px;background:rgba(255,255,255,.35);border-radius:5px;margin-top:10px;overflow:hidden}',
+  '.balk>div{height:100%;background:#ffffff;border-radius:5px}',
+  '.trends{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:12px}',
+  '.trend{background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:12px 14px;box-shadow:0 1px 4px rgba(30,41,59,.06)}',
+  '.trend .p{font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:.05em}',
+  '.trend .v{font-size:22px;font-weight:800;color:#1e293b;margin-top:2px}',
+  '.d{font-size:12px;font-weight:600;margin-top:3px}',
+  '.d.goed{color:#16a34a}.d.slecht{color:#dc2626}.d.neutraal{color:#64748b}',
+  '.blokken{display:grid;grid-template-columns:1fr;gap:12px;margin-bottom:12px}',
+  '@media(min-width:600px){.blokken{grid-template-columns:1fr 1fr}}',
+  '.blok{background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:14px;box-shadow:0 1px 4px rgba(30,41,59,.06)}',
+  '.blok h3{margin:0 0 10px;font-size:11px;color:#ffffff;display:inline-block;padding:4px 10px;border-radius:6px;text-transform:uppercase;letter-spacing:.08em;font-weight:800}',
+  '.blok.blauw{border-top:4px solid #2563eb}',
+  '.blok.groen{border-top:4px solid #16a34a}',
+  '.blok.paars{border-top:4px solid #7c3aed}',
+  '.blok.oranje{border-top:4px solid #ea580c}',
+  '.blok.blauw h3{background:#2563eb}',
+  '.blok.groen h3{background:#16a34a}',
+  '.blok.paars h3{background:#7c3aed}',
+  '.blok.oranje h3{background:#ea580c}',
+  '.metrics{display:grid;grid-template-columns:1fr 1fr;gap:10px}',
+  '.m .v{font-size:19px;font-weight:800;color:#1e293b}',
+  '.m .l{font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:.04em}',
+  '.mini{background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:8px 10px;margin-top:8px;font-size:13px;color:#1e293b}',
+  '.mini .kop{font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:.04em;margin-bottom:4px}',
+  '#gewichtchart{width:100%;height:110px;margin-top:10px}',
+  '.chart{margin-top:10px}',
+  '.chartwrap{display:flex;align-items:stretch;gap:4px}',
+  '.ylabels{display:flex;flex-direction:column;justify-content:space-between;font-size:10px;color:#94a3b8;min-width:24px;text-align:right;height:100px}',
+  '.plot{flex:1}',
+  '.plot svg{width:100%;height:100px;display:block}',
+  '.gridline{stroke:#e2e8f0;stroke-width:1}',
+  '.ideallijn{stroke:#a78bfa;stroke-width:1.5;stroke-dasharray:5 4}',
+  '.xlabels{display:flex;justify-content:space-between;font-size:10px;color:#94a3b8;margin-left:28px;margin-top:2px}',
+  '.legende{font-size:11px;color:#64748b;margin-top:4px}',
+  'button{background:#eef2f7;color:#1e293b;border:1px solid #dbe3ee;border-radius:10px;padding:9px 12px;font-size:13px;font-weight:600;min-height:36px;-webkit-tap-highlight-color:transparent}',
+  'button.ign{background:#fef2f2;color:#b91c1c;border-color:#fecaca}button.ign.aan{background:#dc2626;color:#ffffff;border-color:#dc2626}',
+  'button.ww{background:#ecfdf5;color:#047857;border-color:#a7f3d0}button.ww.aan{background:#0d9488;color:#ffffff;border-color:#0d9488}',
+  'button.sync{background:#2563eb;color:#ffffff;border-color:#2563eb;font-weight:700}',
+  '.coachknop{width:100%}',
+  '#coachtekst{background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:12px;font-size:14px;line-height:1.55;white-space:pre-wrap;margin-top:10px;display:none}',
+  '#coachtekst .blok{box-shadow:none}',
+  '.coachgrid{display:grid;grid-template-columns:1fr;gap:8px;margin-top:8px}',
+  '@media(min-width:600px){.coachgrid{grid-template-columns:1fr 1fr}}',
+  '.coachkop{font-weight:800;font-size:14px;color:#1e293b}',
+  '.coachtekstblok{font-size:13px;line-height:1.5;margin-top:6px}',
+  '.coachslot{margin-top:10px;font-size:12px;color:#64748b;text-align:center}',
+  'details{background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;margin-bottom:10px;box-shadow:0 1px 4px rgba(30,41,59,.06);overflow:hidden}',
+  'summary{cursor:pointer;font-weight:700;font-size:14px;padding:14px;-webkit-tap-highlight-color:transparent;list-style-position:inside}',
+  'details[open] summary{border-bottom:1px solid #e2e8f0}',
+  '.inhoud{padding:12px 14px 14px}',
+  '.row{background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:10px 12px;margin-bottom:8px;display:flex;flex-wrap:wrap;gap:6px;align-items:center}',
+  '.row.ignored{opacity:.4}',
+  '.datum{font-size:12px;color:#64748b;min-width:88px}',
+  '.naam{flex:1;min-width:120px;font-size:14px;color:#1e293b}',
+  '.km{font-size:13px;font-weight:600;color:#1e293b}',
+  '.form{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}',
+  '.form input,.form select{background:#ffffff;color:#1e293b;border:1px solid #dbe3ee;border-radius:10px;padding:9px;font-size:16px;-webkit-appearance:none;appearance:none}',
+  '.klein{font-size:12px;color:#64748b}',
+  '.toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#2563eb;color:#ffffff;padding:10px 18px;border-radius:22px;font-size:13px;font-weight:600;display:none;box-shadow:0 4px 12px rgba(37,99,235,.35)}'
+].join('\n');
+
+// Client-JavaScript bewust zonder backticks en ${}, zodat dit bestand
+// als gewone JS-string geplakt kan worden zonder template-conflicten.
+const CLIENT_JS = [
+  "var $ = function(id){ return document.getElementById(id); };",
+  "function esc(s){ return String(s == null ? '' : s).replace(/[&<>\\\"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','\\\"':'&quot;'}[c]; }); }",
+  "function fmt(n){ return (n == null ? 0 : n).toLocaleString('nl-NL', {maximumFractionDigits:1}); }",
+  "function fmt0(n){ return (n == null ? 0 : n).toLocaleString('nl-NL', {maximumFractionDigits:0}); }",
+  "function kpi(v, l){ return '<div class=\"kpi\"><div class=\"v\">' + v + '</div><div class=\"l\">' + l + '</div></div>'; }",
+  "function trend(p, v, d, goedBijStijging){",
+  "  var cls = 'neutraal', pijl = '\\u25b6  ' + fmt(d) + ' km';",
+  "  if (d > 0.5) { cls = goedBijStijging ? 'goed' : 'slecht'; pijl = '\\u25b2 ' + fmt(d) + ' km'; }",
+  "  if (d < -0.5) { cls = goedBijStijging ? 'slecht' : 'goed'; pijl = '\\u25bc ' + fmt(Math.abs(d)) + ' km'; }",
+  "  if (d == null || isNaN(d)) { cls = 'neutraal'; pijl = '-'; }",
+  "  return '<div class=\"trend\"><div class=\"p\">' + p + '</div><div class=\"v\">' + v + '</div><div class=\"d ' + cls + '\">' + pijl + '</div></div>';",
+  "}",
+  "function metric(v, l){ return '<div class=\"m\"><div class=\"v\">' + v + '</div><div class=\"l\">' + l + '</div></div>'; }",
+  "function laadDash(){",
+  "  fetch('/api/dashboard').then(function(r){ return r.json(); }).then(function(d){",
+  "    $('hero').innerHTML =",
+  "      kpi(fmt(d.totaal.km) + ' km', 'totaal gereden') +",
+  "      kpi(fmt0(d.totaal.aantal), 'ritten') +",
+  "      kpi(fmt(d.totaal.uur) + ' u', 'fietstijd') +",
+  "      kpi(fmt(d.totaal.snelheid) + ' km/u', 'gem. snelheid');",
+  "    $('trends').innerHTML =",
+  "      trend('deze week', fmt(d.week.km) + ' km', d.week.delta, true) +",
+  "      trend('deze maand', fmt(d.maand.km) + ' km', d.maand.delta, true) +",
+  "      trend('afgelopen jaar', fmt(d.jaar.km) + ' km', null, true);",
+  "    var b = $('banner');",
+  "    if (d.planweek_km > 0) {",
+  "      var pct = Math.min(100, Math.round(d.week.km / d.planweek_km * 100));",
+  "      b.innerHTML = '<h3>Op de goede weg?</h3>' +",
+  "        '<div class=\"t\">Deze week: <b>' + fmt(d.week.km) + ' km</b> gereden van <b>' + fmt(d.planweek_km) + ' km</b> gepland (' + pct + '%)</div>' +",
+  "        '<div class=\"balk\"><div style=\"width:' + pct + '%\"></div></div>';",
+  "    } else {",
+  "      b.innerHTML = '<h3>Op de goede weg?</h3>' +",
+  "        '<div class=\"t\">Deze week staan geen trainingen in het schema. Plan je ritten en je ziet hier je voortgang.</div>';",
+  "    }",
+  "    var k = '';",
+  "    for (var i = 0; i < d.komende.length; i++) {",
+  "      var p = d.komende[i];",
+  "      k += '<div class=\"row\"><div class=\"datum\">' + esc(p.datum) + '</div>' +",
+  "        '<div class=\"naam\">' + esc(p.omschrijving) + '<div class=\"klein\">' + esc(p.type) + '</div></div>' +",
+  "        '<div class=\"km\">' + fmt(p.geplande_km) + ' km</div></div>';",
+  "    }",
+  "    var langste = d.conditie.langste || 0;",
+  "    var lp = Math.min(100, Math.round(langste / 235 * 100));",
+  "    $('blokTraining').innerHTML =",
+  "      '<div class=\"metrics\">' +",
+  "      metric(fmt(d.week.km) + ' km', 'deze week') +",
+  "      metric(fmt(d.week.uur) + ' u', 'fietstijd week') + '</div>' +",
+  "      '<div class=\"mini\"><div class=\"kop\">Komende trainingen</div>' + (k || '<span class=\"klein\">Geen gepland</span>') + '</div>' +",
+  "      '<div class=\"mini\"><div class=\"kop\">Langste rit t.o.v. 235 km</div>' +",
+  "      fmt(langste) + ' km (' + lp + '%)<div class=\"balk\" style=\"background:#e2e8f0\"><div style=\"width:' + lp + '%;background:linear-gradient(90deg,#2563eb,#60a5fa)\"></div></div></div>';",
+  "    $('blokConditie').innerHTML =",
+  "      '<div class=\"metrics\">' +",
+  "      metric(fmt(d.conditie.snelheid) + ' km/u', 'gem. snelheid (30 d)') +",
+  "      metric(d.conditie.watt ? fmt0(d.conditie.watt) + ' W' : '-', 'gem. vermogen (30 d)') + '</div>' +",
+  "      '<div class=\"mini\"><div class=\"kop\">Eigen records</div>Langste rit: ' + fmt(langste) + ' km<br>Doel: 235 km aan 28 km/u</div>' +",
+  "      grafiekSnelheid(d.conditie.reeks || []);",
+  "    var g = d.gewicht;",
+  "    if (g.nu != null) {",
+  "      var d7 = g.delta7 == null ? '-' : (g.delta7 > 0 ? '+' : '') + fmt(Math.round(g.delta7*10)/10), d30 = g.delta30 == null ? '-' : (g.delta30 > 0 ? '+' : '') + fmt(Math.round(g.delta30*10)/10);",
+  "      var c7 = g.delta7 == null ? 'neutraal' : (g.delta7 <= 0 ? 'goed' : 'slecht');",
+  "      var c30 = g.delta30 == null ? 'neutraal' : (g.delta30 <= 0 ? 'goed' : 'slecht');",
+  "      $('blokGewicht').innerHTML =",
+  "        '<div class=\"metrics\">' +",
+  "        metric(fmt(g.nu) + ' kg', 'huidige gewicht') +",
+  "        metric(fmt(88 + (g.nu - 90)) + ' kg', 'doel gewicht 88-90') + '</div>' +",
+  "        '<div class=\"d ' + c7 + '\">\\u25b6 ' + d7 + ' kg in 7 dagen</div>' +",
+  "        '<div class=\"d ' + c30 + '\">\\u25b6 ' + d30 + ' kg in 30 dagen</div>' +",
+  "        grafiekGewicht(g.reeks);",
+  "    } else {",
+  "      $('blokGewicht').innerHTML = '<div class=\"klein\">Nog geen metingen. Vul dagelijks je gewicht in onder Gewicht historie.</div>';",
+  "    }",
+  "    if (d.slaap.gem7 != null) {",
+  "      $('blokSlaap').innerHTML =",
+  "        '<div class=\"metrics\">' +",
+  "        metric(fmt(Math.round(d.slaap.gem7*10)/10) + ' u', 'gem. laatste 7 nachten') +",
+  "        metric(d.slaap.laatst ? esc(d.slaap.laatst) : '-', 'laatst naar bed om') + '</div>' +",
+  "        '<div class=\"mini\"><div class=\"kop\">Doel</div>7,5-8 uur en vóór 23:00 naar bed</div>';",
+  "    } else {",
+  "      $('blokSlaap').innerHTML = '<div class=\"klein\">Nog geen slaapregistraties. Vul ze dagelijks in onder Slaap historie.</div>';",
+  "    }",
+  "  });",
+  "}",
+  "function grafiekGewicht(reeks){",
+  "  if (!reeks || reeks.length < 2) return '';",
+  "  var dagMs = function(d){ return Date.parse(d + 'T00:00:00Z'); };",
+  "  var x0 = dagMs(reeks[0].datum), x1 = Date.parse('2027-05-17T00:00:00Z');",
+  "  var huidig = reeks[reeks.length - 1].gewicht_kg;",
+  "  var min = 88, max = huidig, i;",
+  "  for (i = 0; i < reeks.length; i++) { var v = reeks[i].gewicht_kg; if (v < min) min = v; if (v > max) max = v; }",
+  "  var marge = (max - min) * 0.15 || 1; min -= marge; max += marge;",
+  "  var W = 300, H = 100;",
+  "  var X = function(x){ return 4 + (W - 8) * (x - x0) / (x1 - x0); };",
+  "  var Y = function(v){ return 6 + (H - 12) * (1 - (v - min) / (max - min)); };",
+  "  var pts = '', grid = '', ylabels = '', i2;",
+  "  for (i = 0; i < reeks.length; i++) pts += X(dagMs(reeks[i].datum)).toFixed(1) + ',' + Y(reeks[i].gewicht_kg).toFixed(1) + ' ';",
+  "  for (i2 = 0; i2 <= 2; i2++) { var gv = max - (max - min) * i2 / 2; grid += '<line class=\"gridline\" x1=\"0\" y1=\"' + Y(gv).toFixed(1) + '\" x2=\"' + W + '\" y2=\"' + Y(gv).toFixed(1) + '\"/>'; ylabels += '<span>' + fmt(Math.round(gv)) + '</span>'; }",
+  "  var nu = Date.now(); if (nu < x0) nu = x0; if (nu > x1) nu = x1;",
+  "  var doel = Math.max(min, Math.min(max, 89));",
+  "  var ideal = '<line class=\"ideallijn\" x1=\"' + X(nu).toFixed(1) + '\" y1=\"' + Y(Math.max(min, Math.min(max, huidig))).toFixed(1) + '\" x2=\"' + W + '\" y2=\"' + Y(doel).toFixed(1) + '\"/>';",
+  "  return '<div class=\"chart\"><div class=\"chartwrap\"><div class=\"ylabels\">' + ylabels + '</div><div class=\"plot\"><svg viewBox=\"0 0 ' + W + ' ' + H + '\" preserveAspectRatio=\"none\">' + grid + ideal + '<polyline points=\"' + pts + '\" fill=\"none\" stroke=\"#7c3aed\" stroke-width=\"2\"/></svg></div></div>' +",
+  "    '<div class=\"xlabels\"><span>' + esc(reeks[0].datum.slice(5)) + '</span><span>17-05</span></div>' +",
+  "    '<div class=\"legende\"><span style=\"color:#a78bfa\">- -</span> ideaaltraject naar 89 kg op 17 mei 2027</div></div>';",
+  "}",
+  "function grafiekSnelheid(reeks){",
+  "  if (!reeks || reeks.length < 2) return '';",
+  "  var min = Infinity, max = -Infinity, i;",
+  "  for (i = 0; i < reeks.length; i++) { var v = reeks[i].snelheid_km_u; if (v < min) min = v; if (v > max) max = v; }",
+  "  min = Math.min(min, 28); max = Math.max(max, 28);",
+  "  var marge = (max - min) * 0.15 || 2; min -= marge; max += marge;",
+  "  var W = 300, H = 100, n = reeks.length;",
+  "  var X = function(i){ return 4 + (W - 8) * i / (n - 1); };",
+  "  var Y = function(v){ return 6 + (H - 12) * (1 - (v - min) / (max - min)); };",
+  "  var pts = '', grid = '', ylabels = '', i2;",
+  "  for (i = 0; i < n; i++) pts += X(i).toFixed(1) + ',' + Y(reeks[i].snelheid_km_u).toFixed(1) + ' ';",
+  "  for (i2 = 0; i2 <= 2; i2++) { var gv = max - (max - min) * i2 / 2; grid += '<line class=\"gridline\" x1=\"0\" y1=\"' + Y(gv).toFixed(1) + '\" x2=\"' + W + '\" y2=\"' + Y(gv).toFixed(1) + '\"/>'; ylabels += '<span>' + fmt(Math.round(gv)) + '</span>'; }",
+  "  var ideal = '<line class=\"ideallijn\" x1=\"0\" y1=\"' + Y(28).toFixed(1) + '\" x2=\"' + W + '\" y2=\"' + Y(28).toFixed(1) + '\"/>';",
+  "  return '<div class=\"chart\"><div class=\"chartwrap\"><div class=\"ylabels\">' + ylabels + '</div><div class=\"plot\"><svg viewBox=\"0 0 ' + W + ' ' + H + '\" preserveAspectRatio=\"none\">' + grid + ideal + '<polyline points=\"' + pts + '\" fill=\"none\" stroke=\"#16a34a\" stroke-width=\"2\"/></svg></div></div>' +",
+  "    '<div class=\"xlabels\"><span>' + esc(reeks[0].datum_lokaal.slice(5)) + '</span><span>' + esc(reeks[n-1].datum_lokaal.slice(5)) + '</span></div>' +",
+  "    '<div class=\"legende\"><span style=\"color:#a78bfa\">- -</span> doel: 28 km/u gemiddeld</div></div>';",
+  "}",
+  "function laadPlan(){",
+  "  fetch('/api/plan').then(function(r){ return r.json(); }).then(function(plan){",
+  "    var html = '';",
+  "    for (var j = 0; j < plan.length; j++) {",
+  "      var p = plan[j];",
+  "      html += '<div class=\"row\"><div class=\"datum\">' + esc(p.datum) + '</div>' +",
+  "        '<div class=\"naam\">' + esc(p.omschrijving) + '<div class=\"klein\">' + esc(p.type) +",
+  "        (p.opmerking ? ' &middot; ' + esc(p.opmerking) : '') + '</div></div>' +",
+  "        '<div class=\"km\">' + fmt(p.geplande_km) + ' km<br><span class=\"klein\">' + fmt(p.geplande_uur) + ' u</span></div>' +",
+  "        '<button onclick=\"planWeg(' + p.id + ')\">Verwijder</button></div>';",
+  "    }",
+  "    $('plan').innerHTML = html || '<div class=\"klein\">Nog geen trainingen gepland.</div>';",
+  "    $('aantalPlan').textContent = plan.length;",
+  "  });",
+  "}",
+  "function laadRitten(){",
+  "  fetch('/api/activities').then(function(r){ return r.json(); }).then(function(acts){",
+  "    $('aantalRitten').textContent = acts.length;",
+  "    var max = Math.min(15, acts.length);",
+  "    var html = '';",
+  "    for (var i = 0; i < max; i++) {",
+  "      var a = acts[i];",
+  "      html += '<div class=\"row' + (a.genegeerd ? ' ignored' : '') + '\">' +",
+  "        '<div class=\"datum\">' + esc(a.datum_lokaal) + '</div>' +",
+  "        '<div class=\"naam\">' + esc(a.naam) + '<div class=\"klein\">' + esc(a.sporttype) +",
+  "          (a.gem_watt ? ' &middot; ' + Math.round(a.gem_watt) + ' W' : '') +",
+  "          (a.gem_hartslag ? ' &middot; ' + Math.round(a.gem_hartslag) + ' bpm' : '') +",
+  "          (a.notitie ? ' &middot; ' + esc(a.notitie) : '') + '</div></div>' +",
+  "        '<div class=\"km\">' + fmt(a.afstand_km) + ' km<br><span class=\"klein\">' + fmt(a.snelheid_km_u) + ' km/u</span></div>' +",
+  "        '<button class=\"ww' + (a.woonwerk ? ' aan' : '') + '\" onclick=\"act(' + a.id + ',\\'woonwerk\\')\">WW</button>' +",
+  "        '<button class=\"ign' + (a.genegeerd ? ' aan' : '') + '\" onclick=\"act(' + a.id + ',\\'' + (a.genegeerd ? 'activeren' : 'negeren') + '\\')\">' + (a.genegeerd ? 'Terug' : 'Negeren') + '</button>' +",
+  "        '<button onclick=\"notitie(' + a.id + ')\">Notitie</button></div>';",
+  "    }",
+  "    if (acts.length > max) html += '<button class=\"sync\" style=\"width:100%\" onclick=\"meerRitten()\">Toon alle ' + acts.length + ' ritten</button>';",
+  "    window.alleRitten = acts;",
+  "    $('ritten').innerHTML = html || '<div class=\"klein\">Nog geen ritten. Koppel Strava via /auth.</div>';",
+  "  });",
+  "}",
+  "function meerRitten(){",
+  "  var acts = window.alleRitten || [];",
+  "  var html = '';",
+  "  for (var i = 0; i < acts.length; i++) {",
+  "    var a = acts[i];",
+  "    html += '<div class=\"row' + (a.genegeerd ? ' ignored' : '') + '\">' +",
+  "      '<div class=\"datum\">' + esc(a.datum_lokaal) + '</div>' +",
+  "      '<div class=\"naam\">' + esc(a.naam) + '<div class=\"klein\">' + esc(a.sporttype) + '</div></div>' +",
+  "      '<div class=\"km\">' + fmt(a.afstand_km) + ' km<br><span class=\"klein\">' + fmt(a.snelheid_km_u) + ' km/u</span></div>' +",
+  "      '<button class=\"ww' + (a.woonwerk ? ' aan' : '') + '\" onclick=\"act(' + a.id + ',\\'woonwerk\\')\">WW</button>' +",
+  "      '<button class=\"ign' + (a.genegeerd ? ' aan' : '') + '\" onclick=\"act(' + a.id + ',\\'' + (a.genegeerd ? 'activeren' : 'negeren') + '\\')\">' + (a.genegeerd ? 'Terug' : 'Negeren') + '</button>' +",
+  "      '<button onclick=\"notitie(' + a.id + ')\">Notitie</button></div>';",
+  "  }",
+  "  $('ritten').innerHTML = html;",
+  "}",
+  "function laadGewicht(){",
+  "  fetch('/api/gewicht').then(function(r){ return r.json(); }).then(function(g){",
+  "    var html = '';",
+  "    for (var i = 0; i < Math.min(g.length, 10); i++) {",
+  "      html += '<div class=\"row\"><div class=\"datum\">' + g[i].datum + '</div>' +",
+  "        '<div class=\"naam\">' + fmt(g[i].gewicht_kg) + ' kg' +",
+  "        (g[i].notitie ? '<div class=\"klein\">' + esc(g[i].notitie) + '</div>' : '') + '</div>' +",
+  "        '<button onclick=\"gewichtWeg(\\'' + g[i].datum + '\\')\">Verwijder</button></div>';",
+  "    }",
+  "    $('gewichtlijst').innerHTML = html;",
+  "  });",
+  "}",
+  "function laadSlaap(){",
+  "  fetch('/api/slaap').then(function(r){ return r.json(); }).then(function(s){",
+  "    var html = '';",
+  "    var tot = 0, n = Math.min(s.length, 10);",
+  "    for (var i = 0; i < n; i++) {",
+  "      if (i < 7) tot += (s[i].uren || 0);",
+  "      html += '<div class=\"row\"><div class=\"datum\">' + s[i].datum + '</div>' +",
+  "        '<div class=\"naam\">' + fmt(s[i].uren) + ' uur' +",
+  "        (s[i].bedtijd ? ' &middot; naar bed om ' + esc(s[i].bedtijd) : '') +",
+  "        (s[i].notitie ? '<div class=\"klein\">' + esc(s[i].notitie) + '</div>' : '') + '</div>' +",
+  "        '<button onclick=\"slaapWeg(\\'' + s[i].datum + '\\')\">Verwijder</button></div>';",
+  "    }",
+  "    if (n >= 7) html += '<div class=\"klein\">Gemiddeld afgelopen 7 nachten: ' + fmt(Math.round(tot/7*10)/10) + ' uur</div>';",
+  "    $('slaaplijst').innerHTML = html;",
+  "  });",
+  "}",
+  "function planOpslaan(){",
+  "  var b = {datum: $('p_datum').value, omschrijving: $('p_omschrijving').value, type: $('p_type').value,",
+  "    geplande_km: $('p_km').value, geplande_uur: $('p_uur').value, actie:'opslaan'};",
+  "  if (!b.datum) return toast('Vul een datum in');",
+  "  fetch('/api/plan', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(b)}).then(function(){ laadPlan(); laadDash(); });",
+  "}",
+  "function planWeg(id){",
+  "  if (!confirm('Deze training verwijderen?')) return;",
+  "  fetch('/api/plan', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({id:id, actie:'verwijder'})}).then(function(){ laadPlan(); laadDash(); });",
+  "}",
+  "function gewichtOpslaan(){",
+  "  var b = {datum: $('g_datum').value, gewicht_kg: $('g_waarde').value, notitie: $('g_notitie').value, actie:'opslaan'};",
+  "  if (!b.datum || !b.gewicht_kg) return toast('Vul datum en gewicht in');",
+  "  fetch('/api/gewicht', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(b)}).then(function(){ laadGewicht(); laadDash(); });",
+  "}",
+  "function gewichtWeg(datum){",
+  "  if (!confirm('Meting van ' + datum + ' verwijderen?')) return;",
+  "  fetch('/api/gewicht', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({datum: datum, actie:'verwijder'})}).then(function(){ laadGewicht(); laadDash(); });",
+  "}",
+  "function slaapOpslaan(){",
+  "  var b = {datum: $('s_datum').value, uren: $('s_uren').value, bedtijd: $('s_bedtijd').value, notitie: $('s_notitie').value, actie:'opslaan'};",
+  "  if (!b.datum || !b.uren) return toast('Vul datum en uren in');",
+  "  fetch('/api/slaap', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(b)}).then(function(){ laadSlaap(); laadDash(); });",
+  "}",
+  "function slaapWeg(datum){",
+  "  if (!confirm('Slaapregistratie van ' + datum + ' verwijderen?')) return;",
+  "  fetch('/api/slaap', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({datum: datum, actie:'verwijder'})}).then(function(){ laadSlaap(); laadDash(); });",
+  "}",
+  "function act(id, actie){",
+  "  fetch('/api/activiteit', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({id:id, actie:actie})}).then(function(){ laadRitten(); laadDash(); });",
+  "}",
+  "function notitie(id){",
+  "  var t = prompt('Notitie bij deze rit (bijv. \\'dubbel geregistreerd\\'):');",
+  "  if (t === null) return;",
+  "  fetch('/api/activiteit', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({id:id, actie:'notitie', notitie: t})}).then(function(){ laadRitten(); laadDash(); });",
+  "}",
+  "function syncNow(){",
+  "  toast('Synchroniseren\\u2026');",
+  "  fetch('/api/sync', {method:'POST'}).then(function(r){ return r.json(); }).then(function(r){",
+  "    toast(r.ok ? r.aantal + ' ritten gesynchroniseerd' : (r.melding || 'Sync mislukt'));",
+  "    laadRitten(); laadDash();",
+  "  });",
+  "}",
+  "function coach(){",
+  "  var el = $('coachtekst');",
+  "  el.style.display = 'block';",
+  "  el.innerHTML = '<div class=\"klein\">Je coach analyseert je gegevens...</div>';",
+  "  fetch('/api/coach', {method:'POST'}).then(function(r){ return r.json(); }).then(function(r){",
+  "    if (!r.ok) { el.textContent = r.melding || 'Analyse mislukt'; return; }",
+  "    if (!r.blokken) { el.textContent = r.tekst; return; }",
+  "    var kleuren = {training: 'blauw', conditie: 'groen', voeding: 'paars', slaap: 'oranje'};",
+  "    var namen = {training: 'Training', conditie: 'Conditie', voeding: 'Voeding', slaap: 'Slaap'};",
+  "    var html = '<div class=\"coachkop\">' + esc(r.samenvatting) + '</div><div class=\"coachgrid\">';",
+  "    for (var i = 0; i < r.blokken.length; i++) {",
+  "      var b = r.blokken[i];",
+  "      var cat = (b.categorie || '').toLowerCase();",
+  "      var k = kleuren[cat] || 'blauw';",
+  "      html += '<div class=\"blok ' + k + '\"><h3>' + esc(namen[cat] || b.categorie || 'Coach') + '</h3>' +",
+  "        '<div class=\"coachtekstblok\">' + esc(b.tekst || '') + '</div>' +",
+  "        (b.aanbeveling ? '<div class=\"mini\"><div class=\"kop\">Deze week</div>' + esc(b.aanbeveling) + '</div>' : '') +",
+  "        '</div>';",
+  "    }",
+  "    html += '</div>' + (r.slot ? '<div class=\"coachslot\">' + esc(r.slot) + '</div>' : '');",
+  "    el.innerHTML = html;",
+  "  }).catch(function(){ el.textContent = 'Analyse mislukt, probeer het opnieuw.'; });",
+  "}",
+  "function toast(t){ var el = $('toast'); el.textContent = t; el.style.display='block'; setTimeout(function(){ el.style.display='none'; }, 3000); }",
+  "var vandaag = new Date();",
+  "var d = vandaag.getFullYear() + '-' + ('0' + (vandaag.getMonth()+1)).slice(-2) + '-' + ('0' + vandaag.getDate()).slice(-2);",
+  "$('g_datum').value = d;",
+  "$('s_datum').value = d;",
+  "laadDash();",
+  "laadPlan();",
+  "laadRitten();",
+  "laadGewicht();",
+  "laadSlaap();",
+  "function laadGarmin(){",
+  "  fetch('/api/garmin/sync').then(function(r){ return r.json(); }).then(function(g){",
+  "    $('garminstatus').innerHTML = g.gekoppeld ? 'Verbonden als <b>' + esc(g.email) + '</b> (laatste sync: ' + esc(g.laatste_sync) + ')' : 'Nog niet gekoppeld. Vul je Garmin e-mailadres en wachtwoord in en tik op Verbinden.';",
+  "  });",
+  "}",
+  "function garminVerbind(){",
+  "  var b = {email: $('gt_email').value, wachtwoord: $('gt_ww').value};",
+  "  if (!b.email || !b.wachtwoord) return toast('Vul e-mailadres en wachtwoord in');",
+  "  $('garminstatus').textContent = 'Verbinden met Garmin... dit duurt enkele seconden';",
+  "  fetch('/api/garmin/login', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({email: b.email, password: b.wachtwoord})}).then(function(r){ return r.json(); }).then(function(r){",
+  "    toast(r.ok ? 'Garmin verbonden' : (r.melding || 'Mislukt'));",
+  "    $('garminstatus').textContent = r.melding || '';",
+  "    $('gt_ww').value = '';",
+  "    if (r.ok) { laadSlaap(); laadGewicht(); laadDash(); }",
+  "    laadGarmin();",
+  "  }).catch(function(){ $('garminstatus').textContent = 'Verbinden mislukt, probeer het opnieuw.'; });",
+  "}",
+  "function garminSync(){",
+  "  toast('Garmin synchroniseren...');",
+  "  fetch('/api/garmin/sync', {method:'POST'}).then(function(r){ return r.json(); }).then(function(r){",
+  "    toast(r.ok ? r.slaap + ' nachten + ' + r.gewicht + ' metingen gesynchroniseerd' : (r.melding || 'Sync mislukt'));",
+  "    laadSlaap(); laadGewicht(); laadDash(); laadGarmin();",
+  "  });",
+  "}",
+  "laadGarmin();",
+  "function logoOpslaan(){",
+  "  var f = $('lg_bestand').files[0];",
+  "  if (!f) return toast('Kies eerst een afbeelding');",
+  "  var fr = new FileReader();",
+  "  fr.onload = function(){",
+  "    var delen = fr.result.split(',');",
+  "    var mime = (delen[0].match(/data:(.*?);/)||[])[1] || 'image/jpeg';",
+  "    fetch('/api/logo', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({mime: mime, data: delen[1]})}).then(function(x){ return x.json(); }).then(function(x){",
+  "      if (x.ok) { toast('Logo opgeslagen'); logoVervers(); }",
+  "      else toast(x.melding || 'Mislukt');",
+  "    });",
+  "  };",
+  "  fr.readAsDataURL(f);",
+  "}",
+  "function logoVervers(){",
+  "  var v = '/logo.jpg?v=' + Date.now();",
+  "  var img = $('lg_voorbeeld'); img.src = v;",
+  "  img.onload = function(){ img.style.display = 'block'; };",
+  "  img.onerror = function(){ img.style.display = 'none'; };",
+  "  var h = document.querySelector('header img');",
+  "  if (h) h.src = v;",
+  "}",
+  "var lgv = $('lg_voorbeeld');",
+  "if (lgv) { lgv.onload = function(){ if (lgv.naturalWidth > 0) lgv.style.display = 'block'; }; lgv.onerror = function(){ lgv.style.display = 'none'; }; }"
+].join('\n');
+
+function page() {
+  const html = [
+    '<!DOCTYPE html>',
+    '<html lang="nl"><head>',
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">',
+    '<meta name="theme-color" content="#0f172a">',
+    '<meta name="apple-mobile-web-app-capable" content="yes">',
+    '<meta name="apple-mobile-web-app-status-bar-style" content="default">',
+    '<meta name="apple-mobile-web-app-title" content="Fietstocht">',
+    '<title>Fietselfstedentocht 2027</title>',
+    '<link rel="icon" href="/logo.jpg">',
+    '<style>' + CSS + '</style>',
+    '</head><body>',
+    '<header>',
+    '<img src="/logo.jpg" alt="Logo">',
+    '<h1>Fietselfstedentocht 2027</h1>',
+    '</header>',
+    '<main>',
+    '<div class="hero" id="hero"></div>',
+    '<div class="banner" id="banner"></div>',
+    '<div class="trends" id="trends"></div>',
+    '<div class="blokken">',
+    '<div class="blok blauw"><h3>Training</h3><div id="blokTraining"></div></div>',
+    '<div class="blok groen"><h3>Conditie</h3><div id="blokConditie"></div></div>',
+    '<div class="blok paars"><h3>Gewicht</h3><div id="blokGewicht"></div></div>',
+    '<div class="blok oranje"><h3>Slaap</h3><div id="blokSlaap"></div></div>',
+    '</div>',
+    '<div class="blok" style="border-top:4px solid #2563eb">',
+    '<h3 style="background:#2563eb">Coach</h3>',
+    '<button class="sync coachknop" onclick="coach()">Vraag je wekelijkse analyse op</button>',
+    '<div id="coachtekst"></div>',
+    '</div>',
+    '<button class="sync" style="width:100%;margin:2px 0 14px" onclick="syncNow()">Strava nu synchroniseren</button>',
+    '<details><summary>Trainingsschema (<span id="aantalPlan">0</span>)</summary><div class="inhoud">',
+    '<div id="plan"></div>',
+    '<div class="form" style="margin-top:10px">',
+    '<input type="date" id="p_datum" placeholder="Datum">',
+    '<input id="p_omschrijving" placeholder="Omschrijving" style="flex:1;min-width:140px">',
+    '<select id="p_type">',
+    '<option>Duur</option><option>Interval</option><option>Sweetspot</option>',
+    '<option>Drempel</option><option>Herstel</option><option>Woon-werk</option><option>Wedstrijd</option>',
+    '</select>',
+    '<input type="number" id="p_km" placeholder="km" style="width:70px">',
+    '<input type="number" id="p_uur" placeholder="uur" style="width:70px">',
+    '<button onclick="planOpslaan()">Toevoegen</button>',
+    '</div></div></details>',
+    '<details><summary>Gewicht historie</summary><div class="inhoud">',
+    '<div class="form">',
+    '<input type="date" id="g_datum" placeholder="Datum">',
+    '<input type="number" step="0.1" id="g_waarde" placeholder="kg" style="width:80px">',
+    '<input id="g_notitie" placeholder="Notitie (optioneel)" style="flex:1;min-width:120px">',
+    '<button onclick="gewichtOpslaan()">Opslaan</button>',
+    '</div>',
+    '<div id="gewichtlijst"></div></div></details>',
+    '<details><summary>Slaap historie</summary><div class="inhoud">',
+    '<div class="form">',
+    '<input type="date" id="s_datum" placeholder="Datum">',
+    '<input type="number" step="0.5" id="s_uren" placeholder="uren" style="width:70px">',
+    '<input id="s_bedtijd" placeholder="bedtijd bv 23:15" style="width:130px">',
+    '<input id="s_notitie" placeholder="Notitie (optioneel)" style="flex:1;min-width:120px">',
+    '<button onclick="slaapOpslaan()">Opslaan</button>',
+    '</div>',
+    '<div id="slaaplijst"></div></div></details>',
+    '<details><summary>Logo</summary><div class="inhoud">',
+    '<div class="klein" style="margin-bottom:8px">Kies je logo-afbeelding (bijv. je RC-teken). Deze wordt in de database opgeslagen en bovenaan het dashboard en als tabblad-icoon getoond.</div>',
+    '<div class="form">',
+    '<input type="file" id="lg_bestand" accept="image/*" style="flex:1;min-width:180px">',
+    '<button onclick="logoOpslaan()">Opslaan</button>',
+    '</div>',
+    '<img id="lg_voorbeeld" src="/logo.jpg" alt="huidige logo" style="max-height:120px;border-radius:10px;display:none">',
+    '</div></details>',
+    '<details><summary>Garmin-koppeling</summary><div class="inhoud">',
+    '<div class="klein" id="garminstatus" style="margin-bottom:8px">Status laden...</div>',
+    '<div class="form">',
+    '<input id="gt_email" placeholder="Garmin e-mailadres" style="flex:1;min-width:160px">',
+    '<input type="password" id="gt_ww" placeholder="Garmin wachtwoord" style="flex:1;min-width:140px">',
+    '<button onclick="garminVerbind()">Verbinden</button>',
+    '</div>',
+    '<button class="sync" style="width:100%" onclick="garminSync()">Garmin nu synchroniseren</button>',
+    '<div class="klein" style="margin-top:8px">Haalt automatisch de slaap van de afgelopen 7 nachten en je gewichtsmetingen op (ook elke nacht om 03:00 via de cron). Je wachtwoord wordt alleen gebruikt om te verbinden en wordt niet opgeslagen. Handmatig ingevoerde metingen worden nooit overschreven.</div>',
+    '</div></details>',
+    '<details><summary>Ritten (<span id="aantalRitten">0</span>)</summary><div class="inhoud">',
+    '<div class="klein" style="margin-bottom:8px">Tik op <b>WW</b> voor woon-werk, <b>Negeren</b> om een rit niet mee te rekenen, <b>Notitie</b> voor een toelichting.</div>',
+    '<div id="ritten"></div></div></details>',
+    '</main>',
+    '<div class="toast" id="toast"></div>',
+    '<script>',
+    CLIENT_JS,
+    '</script></body></html>'
+  ].join('\n');
+  return new Response(html, {headers: {'Content-Type': 'text/html; charset=utf-8'}});
+}
+
+// ---------- Router ----------
+
+export default {
+  async fetch(request, env) {
+    await ensureSchema(env);
+    const url = new URL(request.url);
+    if (url.pathname === '/logo.jpg') return serveerLogo(env);
+    if (url.pathname === '/auth') return handleAuth(request, env, url);
+    if (url.pathname.startsWith('/api/')) return handleApi(request, env, url);
+    return page();
+  },
+  async scheduled(event, env) {
+    await ensureSchema(env);
+    await syncStrava(env);
+    try { await syncGarmin(env); } catch (e) { /* Garmin-sync mag de cron niet breken */ }
+  }
+};
