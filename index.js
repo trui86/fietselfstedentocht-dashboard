@@ -18,7 +18,9 @@ async function ensureSchema(env) {
     'CREATE TABLE IF NOT EXISTS slaap (datum TEXT PRIMARY KEY, uren REAL, bedtijd TEXT, notitie TEXT DEFAULT \'\')',
     'CREATE TABLE IF NOT EXISTS strava_tokens (athlete_id INTEGER PRIMARY KEY, access_token TEXT, refresh_token TEXT, expires_at INTEGER)',
     'CREATE TABLE IF NOT EXISTS garmin_tokens (email TEXT PRIMARY KEY, di_token TEXT, di_refresh_token TEXT, di_client_id TEXT, updated_at TEXT)',
-    'CREATE TABLE IF NOT EXISTS logo (id INTEGER PRIMARY KEY, mime TEXT, data TEXT)'
+    'CREATE TABLE IF NOT EXISTS logo (id INTEGER PRIMARY KEY, mime TEXT, data TEXT)',
+    'CREATE TABLE IF NOT EXISTS coach_advies (datum TEXT PRIMARY KEY, samenvatting TEXT, blokken TEXT, slot TEXT, created_at TEXT)',
+    'CREATE TABLE IF NOT EXISTS instellingen (key TEXT PRIMARY KEY, waarde TEXT)'
   ];
   try {
     await env.DB.batch(stmts.map(function(q) { return env.DB.prepare(q); }));
@@ -429,62 +431,32 @@ async function handleApi(request, env, url) {
     return json(result.results);
   }
 
-  // Coach: wekelijkse analyse via Mistral API
+  // Coach: analyse via Mistral (handmatig en dagelijks om 21:00 via de cron)
   if (request.method === 'POST' && path === '/api/coach') {
-    if (!env.MISTRAL_API_KEY) {
-      return json({ok: false, melding: 'Voeg eerst een secret MISTRAL_API_KEY toe (van console.mistral.ai).'});
+    const advies = await draaiCoach(env);
+    if (advies.ok === false || !advies.blokken) return json(advies);
+    await slaCoachAdviesOp(env, advies);
+    return json({ok: true, samenvatting: advies.samenvatting, blokken: advies.blokken, slot: advies.slot});
+  }
+  if (path === '/api/coachadvies') {
+    const row = await db.prepare('SELECT datum, samenvatting, blokken, slot FROM coach_advies ORDER BY datum DESC LIMIT 1').first();
+    if (!row) return json({ok: true, leeg: true});
+    let blokken = [];
+    try { blokken = JSON.parse(row.blokken || '[]'); } catch (e) { blokken = []; }
+    return json({ok: true, datum: row.datum, samenvatting: row.samenvatting, blokken: blokken, slot: row.slot});
+  }
+  if (path === '/api/coachmail') {
+    if (request.method === 'POST') {
+      const b = await request.json();
+      const adressen = String(b.adressen || '').split(',').map(function(s){ return s.trim(); }).filter(Boolean).join(', ');
+      await db.prepare(
+        "INSERT INTO instellingen (key, waarde) VALUES ('coach_email', ?) " +
+        "ON CONFLICT(key) DO UPDATE SET waarde = excluded.waarde"
+      ).bind(adressen).run();
+      return json({ok: true, adressen: adressen});
     }
-    const activiteiten = await db.prepare(
-      'SELECT datum_lokaal, naam, afstand_km, fietstijd_uur, gem_watt, gem_hartslag, snelheid_km_u ' +
-      'FROM activities WHERE genegeerd = 0 ORDER BY datum_lokaal DESC LIMIT 40'
-    ).all();
-    const gewicht = await db.prepare('SELECT datum, gewicht_kg FROM gewicht ORDER BY datum DESC LIMIT 14').all();
-    const slaap = await db.prepare('SELECT datum, uren, bedtijd FROM slaap ORDER BY datum DESC LIMIT 14').all();
-    const schema = await db.prepare(
-      'SELECT datum, omschrijving, type, geplande_km FROM plan WHERE datum >= date(\'now\') ORDER BY datum LIMIT 10'
-    ).all();
-
-    const regels = [
-      'Athlete-gegevens:', '- Doel: Fietselfstedentocht op 17 mei 2027, 235 km, gemiddeld 28 km/u.',
-      '- Traint 3x per week: dinsdag kwaliteit, donderdag herstel, zondag lange rit.',
-      '- Slaap registratie (datum, uren, bedtijd): ' + slaap.results.map(s => s.datum + ' ' + s.uren + 'u ' + s.bedtijd).join('; '),
-      '- Gewicht (datum, kg): ' + gewicht.results.map(g => g.datum + ' ' + g.gewicht_kg).join('; '),
-      '- Ritten (recentste eerst): ' + activiteiten.results.map(a =>
-        a.datum_lokaal + ' ' + Math.round(a.afstand_km) + 'km ' + Math.round(a.fietstijd_uur*10)/10 + 'u ' +
-        Math.round(a.snelheid_km_u) + 'km/u' + (a.gem_watt ? ' ' + Math.round(a.gem_watt) + 'W' : '') + (a.gem_hartslag ? ' ' + Math.round(a.gem_hartslag) + 'bpm' : '')
-      ).join('; '),
-      '- Komende trainingen: ' + schema.results.map(p => p.datum + ' ' + p.type + ' ' + p.geplande_km + 'km').join('; ')
-    ].join('\n');
-
-    const aiRes = await fetch('https://api.mistral.ai/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer ' + env.MISTRAL_API_KEY
-      },
-      body: JSON.stringify({
-        model: 'mistral-small-latest',
-        messages: [
-          {role: 'system', content: 'Je bent een Nederlandstalige persoonlijke fietscoach voor Ronald (geboren oktober 1996, 1.96 m, ongeveer 97 kg en wil afvallen richting 88-90 kg, rustpols 56, woont in Giessen, getrouwd, twee kinderen, biljart op donderdagavond, zoon voetbalt op zaterdag). Hij heeft een vermogensmeter op de fiets en een smarttrainer, dus wattages zijn betrouwbaar; zijn FTP is nog niet getest (FTP-test gepland rond 19 januari en hertest rond 16 maart). Hij bereidt zich voor op de Fietselfstedentocht 2027: 235 km op 17 mei 2027 met als doel gemiddeld 28 km/u, traint 3x per week (dinsdag kwaliteit, donderdag herstel, zondag lange rit). Analyseer zijn gegevens en antwoord UITSLUITEND met geldige JSON (geen markdown, geen uitleg eromheen) met precies deze structuur: {"samenvatting": "korte algemene beoordeling van 1-2 zinnen", "blokken": [{"categorie": "training", "tekst": "analyse van zijn training en prestaties", "aanbeveling": "een concrete actie voor de komende week"}, {"categorie": "conditie", "tekst": "analyse van conditie, snelheid, vermogen en richting 28 km/u", "aanbeveling": "een concrete actie"}, {"categorie": "voeding", "tekst": "analyse van gewicht en voeding richting 88-90 kg", "aanbeveling": "een concrete actie"}, {"categorie": "slaap", "tekst": "analyse van slaapduur en bedtijd (hij gaat vaak te laat naar bed)", "aanbeveling": "een concrete actie"}], "slot": "korte motiverende afsluiter van 1 zin"}. De categorieen zijn altijd precies training, conditie, voeding en slaap in deze volgorde. Houd elke tekst maximaal 45 woorden en elke aanbeveling maximaal 25 woorden. Baseer alles op de gegeven gegevens, geen verzonnen cijfers.'},
-          {role: 'user', content: regels}
-        ],
-        max_tokens: 900,
-        response_format: {type: 'json_object'}
-      })
-    });
-    if (!aiRes.ok) {
-      return json({ok: false, melding: 'Mistral API fout: ' + aiRes.status + '. Controleer de MISTRAL_API_KEY.'});
-    }
-    const ai = await aiRes.json();
-    let tekst = ai.choices && ai.choices[0] && ai.choices[0].message ? ai.choices[0].message.content : '';
-    let geparseerd = null;
-    try {
-      geparseerd = JSON.parse(tekst.replace(/^```(json)?\s*/i, '').replace(/\s*```$/, ''));
-    } catch (e) { geparseerd = null; }
-    if (geparseerd && Array.isArray(geparseerd.blokken)) {
-      return json({ok: true, samenvatting: geparseerd.samenvatting || '', blokken: geparseerd.blokken, slot: geparseerd.slot || ''});
-    }
-    return json({ok: true, tekst: tekst});
+    const row = await db.prepare("SELECT waarde FROM instellingen WHERE key = 'coach_email'").first();
+    return json({ok: true, adressen: row ? row.waarde : ''});
   }
 
   // Handmatige synchronisatie + status
@@ -539,6 +511,156 @@ function json(obj, status) {
     status: status || 200,
     headers: {'Content-Type': 'application/json; charset=utf-8'}
   });
+}
+
+// ---------- Coach: dagelijkse analyse via Mistral (knop + cron) ----------
+
+function escHtml(s) {
+  return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+async function draaiCoach(env) {
+  if (!env.MISTRAL_API_KEY) return {ok: false, melding: 'Voeg eerst een secret MISTRAL_API_KEY toe (van console.mistral.ai).'};
+  const db = env.DB;
+  const activiteiten = await db.prepare(
+    'SELECT datum_lokaal, naam, afstand_km, fietstijd_uur, gem_watt, gem_hartslag, snelheid_km_u ' +
+    'FROM activities WHERE genegeerd = 0 ORDER BY datum_lokaal DESC LIMIT 40'
+  ).all();
+  const gewicht = await db.prepare('SELECT datum, gewicht_kg FROM gewicht ORDER BY datum DESC LIMIT 14').all();
+  const gewicht30 = await db.prepare(
+    "SELECT datum, gewicht_kg FROM gewicht WHERE datum >= date('now','-30 days') ORDER BY datum"
+  ).all();
+  const slaap = await db.prepare('SELECT datum, uren, bedtijd FROM slaap ORDER BY datum DESC LIMIT 14').all();
+  const schema = await db.prepare(
+    "SELECT datum, omschrijving, type, geplande_km FROM plan WHERE datum >= date('now') ORDER BY datum LIMIT 10"
+  ).all();
+  const planWeek = await db.prepare(
+    "SELECT COALESCE(SUM(geplande_km),0) km FROM plan WHERE datum >= date('now','-6 days') AND datum < date('now')"
+  ).first();
+  const rit7 = await db.prepare(
+    "SELECT COALESCE(SUM(afstand_km),0) km, COALESCE(SUM(fietstijd_uur),0) uur FROM activities WHERE genegeerd = 0 AND datum_lokaal >= date('now','-6 days') AND datum_lokaal < date('now')"
+  ).first();
+  const rit28 = await db.prepare(
+    "SELECT COALESCE(SUM(fietstijd_uur),0)/4.0 uur FROM activities WHERE genegeerd = 0 AND datum_lokaal >= date('now','-27 days') AND datum_lokaal < date('now')"
+  ).first();
+
+  const dagenTot = Math.max(0, Math.round((new Date('2027-05-17').getTime() - Date.now()) / 86400000));
+  const weekNr = Math.floor((Date.now() - new Date('2026-12-28').getTime()) / (7 * 86400000)) + 1;
+  const herstelweek = weekNr > 0 && weekNr % 4 === 0;
+  function slaapGem(arr) { return arr.length ? Math.round(arr.reduce(function(t, s){ return t + (s.uren || 0); }, 0) / arr.length * 10) / 10 : null; }
+  const s7 = slaapGem(slaap.results.slice(0, 7));
+  const sV = slaapGem(slaap.results.slice(7, 14));
+  let kgPerWeek = null;
+  const gOud = gewicht30.results[0];
+  const gNieuw = gewicht30.results[gewicht30.results.length - 1];
+  if (gOud && gNieuw && gNieuw.datum !== gOud.datum) {
+    const dagen = (new Date(gNieuw.datum).getTime() - new Date(gOud.datum).getTime()) / 86400000;
+    if (dagen >= 7) kgPerWeek = Math.round((gNieuw.gewicht_kg - gOud.gewicht_kg) / dagen * 7 * 100) / 100;
+  }
+  const acwr = rit28.uur > 0.3 ? Math.round(rit7.uur / rit28.uur * 100) / 100 : null;
+
+  const regels = [
+    'Athlete-gegevens en context:',
+    '- Doel: Fietselfstedentocht op 17 mei 2027, 235 km, gemiddeld 28 km/u.',
+    '- Traint 3x per week: dinsdag kwaliteit, donderdag herstel, zondag lange rit.',
+    '- Trainingsplan-weeknummer: ' + weekNr + ' van 20' + (herstelweek ? ' (herstelweek!)' : '') + ', dagen tot de tocht: ' + dagenTot + '.',
+    '- Gereden afgelopen 7 dagen: ' + Math.round(rit7.km) + ' km in ' + (Math.round(rit7.uur * 10) / 10) + ' uur; geplande km zelfde periode: ' + Math.round(planWeek.km) + ' km.',
+    '- Belastingsverhouding (laatste 7 dagen vs. 28-daags gemiddelde; 0,8-1,3 is gebalanceerd): ' + (acwr === null ? 'te weinig data' : acwr) + '.',
+    '- Gewichtstrend laatste 30 dagen: ' + (kgPerWeek === null ? 'te weinig data' : kgPerWeek + ' kg per week (doel: -0,5 tot -0,7 kg/week richting 88-90 kg)') + '.',
+    '- Slaap: gemiddeld ' + (s7 === null ? 'geen data' : s7 + ' u laatste 7 nachten') + (sV === null ? '' : ' versus ' + sV + ' u de week ervoor (norm: 7,5-9 u)') + '.',
+    '- Slaap registratie (datum, uren, bedtijd): ' + slaap.results.map(function(s){ return s.datum + ' ' + s.uren + 'u ' + s.bedtijd; }).join('; '),
+    '- Gewicht (datum, kg): ' + gewicht.results.map(function(g){ return g.datum + ' ' + g.gewicht_kg; }).join('; '),
+    '- Ritten (recentste eerst): ' + activiteiten.results.map(function(a){
+        return a.datum_lokaal + ' ' + Math.round(a.afstand_km) + 'km ' + (Math.round(a.fietstijd_uur * 10) / 10) + 'u ' +
+        Math.round(a.snelheid_km_u) + 'km/u' + (a.gem_watt ? ' ' + Math.round(a.gem_watt) + 'W' : '') + (a.gem_hartslag ? ' ' + Math.round(a.gem_hartslag) + 'bpm' : '');
+      }).join('; '),
+    '- Komende trainingen: ' + schema.results.map(function(p){ return p.datum + ' ' + p.type + ' ' + p.geplande_km + 'km'; }).join('; '),
+    '',
+    'Opdracht: dit is de DAGELIJKSE coachanalyse van 21:00. Geef een korte terugblik op vandaag en concreet advies voor MORGEN, met de geplande training van morgen (indien in de lijst) als uitgangspunt.'
+  ].join('\n');
+
+  const systeem = 'Je bent de persoonlijke trainer en dagelijkse coach van Ronald (geboren oktober 1996, 1.96 m, ongeveer 97 kg, doel 88-90 kg, rustpols 56, woont in Giessen, getrouwd, twee kinderen, biljart op donderdagavond, zoon voetbalt op zaterdag). Hij heeft een vermogensmeter en een smarttrainer (wattages betrouwbaar), zijn FTP is nog niet getest (test rond 19 januari, hertest rond 16 maart 2027) en hij bereidt zich voor op de Fietselfstedentocht: 235 km op 17 mei 2027, doel gemiddeld 28 km/u, 3 trainingen per week (dinsdag kwaliteit, donderdag herstelrit, zondag lange rit). Jouw vaste trainingsprincipes: 1) polarisatie: 80% van de kilometers rustig (zone 1-2, praattempo), 20% hard; 2) progressieve overload met elke 4e week een herstelweek; adaptatie gebeurt tijdens herstel, niet op de fiets; 3) voeding: afvallen maximaal 0,5-1,0% lichaamsgewicht per week richting 88-90 kg; eiwit 1,6-2,4 g/kg per dag verdeeld over de dag; op ritten langer dan 2 uur 60-90 g koolhydraten per uur (glucose + fructose mengsel); vol eten op harde trainingsdagen, tekort op lichte dagen; 4) slaap: 7,5-9 uur is de norm; bij slaaptekort voor een kwaliteitssessie de belasting omlaag; 5) herstel: bij dalende prestaties, verslechterende slaap of duidelijke vermoeidheid schroeven, niet doorduwen; alcohol matig rond trainingen. Regels: baseer ALLES op de aangeleverde gegevens en citeer de cijfers die je gebruikt (bijv. je sliep gemiddeld 6,8 uur); verzin geen cijfers; wees concreet met maximaal 1-2 acties per onderwerp; toon betrokken, direct en motiverend; geen medische diagnoses. Antwoord UITSLUITEND met geldige JSON (geen markdown) met precies deze structuur: {"samenvatting": "terugblik op vandaag + belangrijkste advies voor morgen, max 2 zinnen", "blokken": [{"categorie": "training", "koers": "op koers of achter op koers of te weinig data", "tekst": "analyse van training met gebruikte cijfers", "aanbeveling": "een concrete actie voor morgen"}, {"categorie": "conditie", "koers": "op koers of achter op koers of te weinig data", "tekst": "analyse van conditie, snelheid en vermogen richting 28 km/u", "aanbeveling": "een concrete actie"}, {"categorie": "voeding", "koers": "op koers of achter op koers of te weinig data", "tekst": "analyse van gewichtstrend en voeding richting 88-90 kg", "aanbeveling": "een concrete actie"}, {"categorie": "slaap", "koers": "op koers of achter op koers of te weinig data", "tekst": "analyse van slaapduur en bedtijd (hij gaat vaak te laat naar bed)", "aanbeveling": "een concrete actie"}], "slot": "korte motiverende afsluiter van 1 zin"}. De categorieen zijn altijd precies training, conditie, voeding en slaap in deze volgorde. Houd elke tekst maximaal 45 woorden en elke aanbeveling maximaal 25 woorden.';
+
+  const aiRes = await fetch('https://api.mistral.ai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + env.MISTRAL_API_KEY
+    },
+    body: JSON.stringify({
+      model: 'mistral-small-latest',
+      messages: [
+        {role: 'system', content: systeem},
+        {role: 'user', content: regels}
+      ],
+      max_tokens: 1200,
+      response_format: {type: 'json_object'}
+    })
+  });
+  if (!aiRes.ok) return {ok: false, melding: 'Mistral API fout: ' + aiRes.status + '. Controleer de MISTRAL_API_KEY.'};
+  const ai = await aiRes.json();
+  let tekst = ai.choices && ai.choices[0] && ai.choices[0].message ? ai.choices[0].message.content : '';
+  let geparseerd = null;
+  try {
+    geparseerd = JSON.parse(tekst);
+  } catch (e) {
+    try {
+      const a = tekst.indexOf('{');
+      const b = tekst.lastIndexOf('}');
+      if (a >= 0 && b > a) geparseerd = JSON.parse(tekst.slice(a, b + 1));
+    } catch (e2) { geparseerd = null; }
+  }
+  if (geparseerd && Array.isArray(geparseerd.blokken)) {
+    return {ok: true, samenvatting: geparseerd.samenvatting || '', blokken: geparseerd.blokken, slot: geparseerd.slot || ''};
+  }
+  return {ok: true, tekst: tekst};
+}
+
+async function slaCoachAdviesOp(env, advies) {
+  try {
+    await env.DB.prepare(
+      "INSERT INTO coach_advies (datum, samenvatting, blokken, slot, created_at) " +
+      "VALUES (date('now'), ?, ?, ?, datetime('now')) " +
+      "ON CONFLICT(datum) DO UPDATE SET samenvatting=excluded.samenvatting, blokken=excluded.blokken, slot=excluded.slot, created_at=excluded.created_at"
+    ).bind(advies.samenvatting || '', JSON.stringify(advies.blokken || []), advies.slot || '').run();
+  } catch (e) { /* opslaan mag de coach niet breken */ }
+}
+
+async function stuurCoachMail(env, advies) {
+  let row = null;
+  try { row = await env.DB.prepare("SELECT waarde FROM instellingen WHERE key = 'coach_email'").first(); } catch (e) { row = null; }
+  const adressen = (row && row.waarde ? row.waarde : '').split(',').map(function(s){ return s.trim(); }).filter(Boolean);
+  if (!adressen.length || !env.RESEND_API_KEY) {
+    return {verstuurd: false, reden: !adressen.length ? 'geen e-mailadressen ingesteld' : 'RESEND_API_KEY ontbreekt'};
+  }
+  const namen = {training: 'Training', conditie: 'Conditie', voeding: 'Voeding', slaap: 'Slaap'};
+  const kleuren = {training: '#2563eb', conditie: '#16a34a', voeding: '#9333ea', slaap: '#ea580c'};
+  let html = '<div style="font-family:-apple-system,Arial,sans-serif;max-width:600px;margin:0 auto;color:#1e293b">';
+  html += '<h2 style="color:#2563eb">Coachanalyse</h2><p style="font-size:16px"><b>' + escHtml(advies.samenvatting || '') + '</b></p>';
+  (advies.blokken || []).forEach(function(b) {
+    const cat = (b.categorie || '').toLowerCase();
+    html += '<div style="border-left:4px solid ' + (kleuren[cat] || '#2563eb') + ';padding:10px 14px;margin:12px 0;background:#f8fafc;border-radius:8px">';
+    html += '<h3 style="margin:0 0 6px;color:' + (kleuren[cat] || '#2563eb') + '">' + escHtml(namen[cat] || b.categorie) + (b.koers ? ' &middot; ' + escHtml(b.koers) : '') + '</h3>';
+    html += '<p style="margin:0 0 6px">' + escHtml(b.tekst || '') + '</p>';
+    if (b.aanbeveling) html += '<p style="margin:0"><b>Morgen:</b> ' + escHtml(b.aanbeveling) + '</p>';
+    html += '</div>';
+  });
+  html += (advies.slot ? '<p style="color:#64748b">' + escHtml(advies.slot) + '</p>' : '') +
+    '<p style="color:#94a3b8;font-size:12px">Fietselfstedentocht 2027 &middot; dagelijkse coachanalyse</p></div>';
+  const res = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + env.RESEND_API_KEY
+    },
+    body: JSON.stringify({
+      from: env.COACH_MAIL_FROM || 'Fietselfstedentocht-coach <onboarding@resend.dev>',
+      to: adressen,
+      subject: 'Coach-advis voor morgen',
+      html: html
+    })
+  });
+  return {verstuurd: res.ok, status: res.status};
 }
 
 // ---------- Logo uit D1 ----------
@@ -649,6 +771,7 @@ const CSS = [
   '.coachkop{font-weight:800;font-size:14px;color:#1e293b}',
   '.coachtekstblok{font-size:13px;line-height:1.5;margin-top:6px}',
   '.coachslot{margin-top:10px;font-size:12px;color:#64748b;text-align:center}',
+'.koersbadge{display:inline-block;font-size:11px;font-weight:700;padding:2px 8px;border-radius:10px;background:#e2e8f0;color:#334155;margin-left:6px;vertical-align:middle}',
   'details{background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;margin-bottom:10px;box-shadow:0 1px 4px rgba(30,41,59,.06);overflow:hidden}',
   'summary{cursor:pointer;font-weight:700;font-size:14px;padding:14px;-webkit-tap-highlight-color:transparent;list-style-position:inside}',
   'details[open] summary{border-bottom:1px solid #e2e8f0}',
@@ -911,28 +1034,50 @@ const CLIENT_JS = [
   "    laadRitten(); laadDash();",
   "  });",
   "}",
+  "function renderCoach(r, el){",
+  "  if (!r.ok) { el.textContent = r.melding || 'Analyse mislukt'; return; }",
+  "  if (!r.blokken) { el.textContent = r.tekst || ''; return; }",
+  "  var kleuren = {training: 'blauw', conditie: 'groen', voeding: 'paars', slaap: 'oranje'};",
+  "  var namen = {training: 'Training', conditie: 'Conditie', voeding: 'Voeding', slaap: 'Slaap'};",
+  "  var html = '<div class=\"coachkop\">' + esc(r.samenvatting) + '</div>' + (r.datum ? '<div class=\"klein\" style=\"margin-top:4px\">Analyse van ' + esc(r.datum) + '</div>' : '') + '<div class=\"coachgrid\">';",
+  "  for (var i = 0; i < r.blokken.length; i++) {",
+  "    var b = r.blokken[i];",
+  "    var cat = (b.categorie || '').toLowerCase();",
+  "    var k = kleuren[cat] || 'blauw';",
+  "    html += '<div class=\"blok ' + k + '\"><h3>' + esc(namen[cat] || b.categorie || 'Coach') + (b.koers ? ' <span class=\"koersbadge\">' + esc(b.koers) + '</span>' : '') + '</h3>' +",
+  "      '<div class=\"coachtekstblok\">' + esc(b.tekst || '') + '</div>' +",
+  "      (b.aanbeveling ? '<div class=\"mini\"><div class=\"kop\">Morgen</div>' + esc(b.aanbeveling) + '</div>' : '') +",
+  "      '</div>';",
+  "  }",
+  "  html += '</div>' + (r.slot ? '<div class=\"coachslot\">' + esc(r.slot) + '</div>' : '');",
+  "  el.innerHTML = html;",
+  "}",
   "function coach(){",
   "  var el = $('coachtekst');",
   "  el.style.display = 'block';",
   "  el.innerHTML = '<div class=\"klein\">Je coach analyseert je gegevens...</div>';",
   "  fetch('/api/coach', {method:'POST'}).then(function(r){ return r.json(); }).then(function(r){",
-  "    if (!r.ok) { el.textContent = r.melding || 'Analyse mislukt'; return; }",
-  "    if (!r.blokken) { el.textContent = r.tekst; return; }",
-  "    var kleuren = {training: 'blauw', conditie: 'groen', voeding: 'paars', slaap: 'oranje'};",
-  "    var namen = {training: 'Training', conditie: 'Conditie', voeding: 'Voeding', slaap: 'Slaap'};",
-  "    var html = '<div class=\"coachkop\">' + esc(r.samenvatting) + '</div><div class=\"coachgrid\">';",
-  "    for (var i = 0; i < r.blokken.length; i++) {",
-  "      var b = r.blokken[i];",
-  "      var cat = (b.categorie || '').toLowerCase();",
-  "      var k = kleuren[cat] || 'blauw';",
-  "      html += '<div class=\"blok ' + k + '\"><h3>' + esc(namen[cat] || b.categorie || 'Coach') + '</h3>' +",
-  "        '<div class=\"coachtekstblok\">' + esc(b.tekst || '') + '</div>' +",
-  "        (b.aanbeveling ? '<div class=\"mini\"><div class=\"kop\">Deze week</div>' + esc(b.aanbeveling) + '</div>' : '') +",
-  "        '</div>';",
-  "    }",
-  "    html += '</div>' + (r.slot ? '<div class=\"coachslot\">' + esc(r.slot) + '</div>' : '');",
-  "    el.innerHTML = html;",
+  "    renderCoach(r, el);",
   "  }).catch(function(){ el.textContent = 'Analyse mislukt, probeer het opnieuw.'; });",
+  "}",
+  "function laadCoachAdvies(){",
+  "  var el = $('coachtekst');",
+  "  if (!el) return;",
+  "  fetch('/api/coachadvies').then(function(r){ return r.json(); }).then(function(r){",
+  "    if (r.ok && r.blokken && r.blokken.length) { el.style.display = 'block'; renderCoach(r, el); }",
+  "  });",
+  "}",
+  "function coachMailOpslaan(){",
+  "  fetch('/api/coachmail', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({adressen: $('cm_adressen').value})}).then(function(r){ return r.json(); }).then(function(r){",
+  "    toast(r.ok ? 'E-mailadressen opgeslagen' : 'Opslaan mislukt');",
+  "    laadCoachMail();",
+  "  });",
+  "}",
+  "function laadCoachMail(){",
+  "  fetch('/api/coachmail').then(function(r){ return r.json(); }).then(function(r){",
+  "    if ($('cm_adressen')) $('cm_adressen').value = r.adressen || '';",
+  "    if ($('cm_status')) $('cm_status').textContent = r.adressen ? 'Ontvangers: ' + r.adressen : 'Nog geen adressen ingesteld.';",
+  "  });",
   "}",
   "function toast(t){ var el = $('toast'); el.textContent = t; el.style.display='block'; setTimeout(function(){ el.style.display='none'; }, 3000); }",
   "var vandaag = new Date();",
@@ -944,6 +1089,8 @@ const CLIENT_JS = [
   "laadRitten();",
   "laadGewicht();",
   "laadSlaap();",
+  "laadCoachAdvies();",
+  "laadCoachMail();",
   "function laadGarmin(){",
   "  fetch('/api/garmin/sync').then(function(r){ return r.json(); }).then(function(g){",
   "    $('garminstatus').innerHTML = g.gekoppeld ? 'Verbonden als <b>' + esc(g.email) + '</b> (laatste sync: ' + esc(g.laatste_sync) + ')' : 'Nog niet gekoppeld. Vul je Garmin e-mailadres en wachtwoord in en tik op Verbinden.';",
@@ -1025,7 +1172,8 @@ function page() {
     '</div>',
     '<div class="blok" style="border-top:4px solid #2563eb">',
     '<h3 style="background:#2563eb">Coach</h3>',
-    '<button class="sync coachknop" onclick="coach()">Vraag je wekelijkse analyse op</button>',
+    '<button class="sync coachknop" onclick="coach()">Vraag nieuwe coachanalyse op</button>',
+    '<div class="klein" style="margin-top:6px">Elke dag om 21:00 maakt de coach automatisch een daganalyse en stuurt die per mail naar de ingestelde adressen (zie Coach-e-mail hieronder). Het meest recente dagadvies staat hier.</div>',
     '<div id="coachtekst"></div>',
     '</div>',
     '<button class="sync" style="width:100%;margin:2px 0 14px" onclick="syncNow()">Strava nu synchroniseren</button>',
@@ -1067,6 +1215,14 @@ function page() {
     '</div>',
     '<img id="lg_voorbeeld" src="/logo.jpg" alt="huidige logo" style="max-height:120px;border-radius:10px;display:none">',
     '</div></details>',
+    '<details><summary>Coach-e-mail</summary><div class="inhoud">',
+    '<div class="klein" style="margin-bottom:8px">Komma-gescheiden lijst van adressen die elke dag om 21:00 de coachanalyse ontvangen.</div>',
+    '<div class="form">',
+    '<input id="cm_adressen" placeholder="bijv. r_colijn@hotmail.com, ander@example.com" style="flex:1;min-width:200px">',
+    '<button onclick="coachMailOpslaan()">Opslaan</button>',
+    '</div>',
+    '<div class="klein" id="cm_status" style="margin-top:6px"></div>',
+    '</div></details>',
     '<details><summary>Garmin-koppeling</summary><div class="inhoud">',
     '<div class="klein" id="garminstatus" style="margin-bottom:8px">Status laden...</div>',
     '<div class="form">',
@@ -1102,7 +1258,24 @@ export default {
   },
   async scheduled(event, env) {
     await ensureSchema(env);
-    await syncStrava(env);
-    try { await syncGarmin(env); } catch (e) { /* Garmin-sync mag de cron niet breken */ }
+    // Dagelijkse coachanalyse om 21:00 Nederlandse tijd: de cron vuurt op
+    // 19:00 UTC (zomertijd) en 20:00 UTC (wintertijd); alleen als het uur
+    // in Europe/Amsterdam 21 is, draait de coach en gaat de mail eruit.
+    const uurAmsterdam = Number(new Intl.DateTimeFormat('nl-NL', {hour: 'numeric', hour12: false, timeZone: 'Europe/Amsterdam'}).format(new Date(event.scheduledTime)));
+    if (uurAmsterdam === 21) {
+      await syncStrava(env); // vandaagse rit eerst synchroniseren
+      try {
+        const advies = await draaiCoach(env);
+        if (advies && advies.ok !== false && advies.blokken) {
+          await slaCoachAdviesOp(env, advies);
+          await stuurCoachMail(env, advies);
+        }
+      } catch (e) { /* coach mag de sync niet breken */ }
+      return;
+    }
+    if (uurAmsterdam < 20) {
+      await syncStrava(env);
+      try { await syncGarmin(env); } catch (e) { /* Garmin-sync mag de cron niet breken */ }
+    }
   }
 };
