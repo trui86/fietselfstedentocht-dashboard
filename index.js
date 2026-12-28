@@ -458,6 +458,13 @@ async function handleApi(request, env, url) {
     const row = await db.prepare("SELECT waarde FROM instellingen WHERE key = 'coach_email'").first();
     return json({ok: true, adressen: row ? row.waarde : ''});
   }
+  if (request.method === 'POST' && path === '/api/coachmail/test') {
+    const advies = await draaiCoach(env);
+    if (advies.ok === false || !advies.blokken) return json(advies);
+    await slaCoachAdviesOp(env, advies);
+    const m = await stuurCoachMail(env, advies);
+    return json({ok: m.verstuurd, melding: m.verstuurd ? 'Testmail verstuurd naar de ingestelde adressen.' : ('Niet verstuurd: ' + (m.reden || ('Resend-status ' + m.status)))});
+  }
 
   // Handmatige synchronisatie + status
   if (path === '/api/sync') {
@@ -1073,6 +1080,15 @@ const CLIENT_JS = [
   "    laadCoachMail();",
   "  });",
   "}",
+  "function coachMailTest(){",
+  "  var el = $('cm_status');",
+  "  if (el) el.textContent = 'Coach draait en testmail wordt verstuurd...';",
+  "  fetch('/api/coachmail/test', {method:'POST'}).then(function(r){ return r.json(); }).then(function(r){",
+  "    toast(r.melding || (r.ok ? 'Testmail verstuurd' : 'Test mislukt'));",
+  "    if ($('cm_status')) $('cm_status').textContent = r.melding || '';",
+  "    laadCoachAdvies();",
+  "  }).catch(function(){ if ($('cm_status')) $('cm_status').textContent = 'Test mislukt, probeer het opnieuw.'; });",
+  "}",
   "function laadCoachMail(){",
   "  fetch('/api/coachmail').then(function(r){ return r.json(); }).then(function(r){",
   "    if ($('cm_adressen')) $('cm_adressen').value = r.adressen || '';",
@@ -1220,6 +1236,7 @@ function page() {
     '<div class="form">',
     '<input id="cm_adressen" placeholder="bijv. r_colijn@hotmail.com, ander@example.com" style="flex:1;min-width:200px">',
     '<button onclick="coachMailOpslaan()">Opslaan</button>',
+    '<button onclick="coachMailTest()">Verstuur testmail</button>',
     '</div>',
     '<div class="klein" id="cm_status" style="margin-top:6px"></div>',
     '</div></details>',
