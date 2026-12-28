@@ -1420,12 +1420,12 @@ function page(mode) {
     '<meta name="apple-mobile-web-app-capable" content="yes">',
     '<meta name="apple-mobile-web-app-status-bar-style" content="default">',
     '<meta name="apple-mobile-web-app-title" content="Fietstocht">',
-    '<title>Fietselfstedentocht 2027' + (mode === 'beheer' ? ' - Beheer' : '') + '</title>',
+    '<title>Fietselfstedentocht 2027' + (mode === 'beheer' ? ' - Coach' : '') + '</title>',
     '<link rel="icon" href="/logo.jpg">',
     '<style>' + CSS + '</style>',
     '</head><body data-pagina=\"' + mode + '">',
     '<header>',
-    '<nav class=\"topnav\"><a href=\"/\"' + (mode !== 'beheer' ? ' class=\"aan\"' : '') + '>Dashboard</a><a href=\"/beheer\"' + (mode === 'beheer' ? ' class=\"aan\"' : '') + '>Beheer</a></nav>',
+    '<nav class=\"topnav\"><a href=\"/\"' + (mode !== 'beheer' ? ' class=\"aan\"' : '') + '>Dashboard</a><a href=\"/coach\"' + (mode === 'beheer' ? ' class=\"aan\"' : '') + '>Coach</a></nav>',
     '<img src="/logo.jpg" alt="Logo">',
     '<h1>Fietselfstedentocht 2027</h1>',
     '</header>',
@@ -1449,7 +1449,8 @@ export default {
     if (url.pathname === '/logo.jpg') return serveerLogo(env);
     if (url.pathname === '/auth') return handleAuth(request, env, url);
     if (url.pathname.startsWith('/api/')) return handleApi(request, env, url);
-    if (url.pathname === '/beheer') return page('beheer');
+    if (url.pathname === '/coach') return page('beheer');
+    if (url.pathname === '/beheer') return Response.redirect(url.origin + '/coach', 302);
     return page();
   },
   async scheduled(event, env) {
