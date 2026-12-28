@@ -1043,7 +1043,7 @@ const CLIENT_JS = [
   "        (p.opmerking ? ' &middot; ' + esc(p.opmerking) : '') + '</div></div>' +",
   "        '<div class=\"km\">' + fmt(p.geplande_km) + ' km<br><span class=\"klein\">' + fmt(p.geplande_uur) + ' u</span></div>' +",
   "        (['interval','sweetspot','drempel','duur','herstel'].indexOf((p.type || '').toLowerCase()) >= 0 ? '<button class=\"ictknop\" title=\"Workoutbestand downloaden\" onclick=\"workoutMenu(event, ' + p.id + ')\">' + DLICOON + '</button>' : '') +",
-  "        '<button class=\"ictknop prullen\" title=\"Verwijderen\" onclick=\"planWeg(' + p.id + ')\">' + PRULLENICOON + '</button></div>',"
+  "        '<button class=\"ictknop prullen\" title=\"Verwijderen\" onclick=\"planWeg(' + p.id + ')\">' + PRULLENICOON + '</button></div>';",
   "    }",
   "    $('plan').innerHTML = html || '<div class=\"klein\">Nog geen trainingen gepland.</div>';",
   "    $('aantalPlan').textContent = plan.length;",
