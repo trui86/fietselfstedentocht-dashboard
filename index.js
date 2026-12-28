@@ -466,6 +466,37 @@ async function handleApi(request, env, url) {
     return json({ok: m.verstuurd, melding: m.verstuurd ? 'Testmail verstuurd naar de ingestelde adressen.' : ('Niet verstuurd: ' + (m.reden || ('Resend-status ' + m.status)))});
   }
 
+  // FTP-instelling (voor .erg workoutbestanden)
+  if (path === '/api/ftp') {
+    if (request.method === 'POST') {
+      const b = await request.json();
+      const ftp = Math.max(80, Math.round(Number(b.ftp) || 200));
+      await db.prepare(
+        "INSERT INTO instellingen (key, waarde) VALUES ('ftp', ?) " +
+        "ON CONFLICT(key) DO UPDATE SET waarde = excluded.waarde"
+      ).bind(String(ftp)).run();
+      return json({ok: true, ftp: ftp});
+    }
+    return json({ok: true, ftp: await getFtp(env)});
+  }
+
+  // Workoutbestand (.erg / .mrc / .zwo) voor een geplande training
+  if (request.method === 'GET' && path === '/api/workout') {
+    const url2 = new URL(request.url);
+    const id = Number(url2.searchParams.get('id'));
+    const formaat = String(url2.searchParams.get('formaat') || 'erg').toLowerCase();
+    if (!id) return json({ok: false, melding: 'Onbekende training.'}, 400);
+    const p = await db.prepare('SELECT datum, omschrijving, type, geplande_km, geplande_uur FROM plan WHERE id = ?').bind(id).first();
+    if (!p) return json({ok: false, melding: 'Training niet gevonden.'}, 404);
+    const bestand = maakWorkoutBestand(p, formaat, await getFtp(env));
+    if (!bestand) return json({ok: false, melding: 'Voor type ' + p.type + ' wordt geen workoutbestand gemaakt (alleen interval, sweetspot, drempel, duur en herstel).'}, 400);
+    const mime = formaat === 'zwo' ? 'application/xml' : 'text/plain';
+    return new Response(bestand.bestand, {headers: {
+      'Content-Type': mime + '; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="training-' + p.datum + '-' + formaat + '.' + formaat + '"'
+    }});
+  }
+
   // Handmatige synchronisatie + status
   if (path === '/api/sync') {
     if (request.method === 'POST') {
@@ -670,6 +701,85 @@ async function stuurCoachMail(env, advies) {
   return {verstuurd: res.ok, status: res.status};
 }
 
+async function getFtp(env) {
+  let row = null;
+  try { row = await env.DB.prepare("SELECT waarde FROM instellingen WHERE key = 'ftp'").first(); } catch (e) { row = null; }
+  const v = row ? Number(row.waarde) : 0;
+  return v >= 80 ? Math.round(v) : 200;
+}
+
+function workoutSegmenten(type, uren) {
+  const s = [];
+  const op = function(sec, pct) { s.push({sec: Math.round(sec), pct: pct}); };
+  if (type === 'interval') {
+    op(600, 0.55); op(120, 0.75);
+    for (var i = 0; i < 5; i++) { op(240, 1.05); op(180, 0.60); }
+    op(600, 0.50);
+  } else if (type === 'sweetspot') {
+    op(600, 0.55); op(120, 0.80);
+    op(1200, 0.90); op(300, 0.60);
+    op(1200, 0.90);
+    op(600, 0.50);
+  } else if (type === 'drempel') {
+    op(600, 0.55); op(120, 0.85);
+    for (var j = 0; j < 3; j++) { op(720, 1.00); op(180, 0.60); }
+    op(600, 0.50);
+  } else if (type === 'herstel') {
+    op((uren || 1) * 3600, 0.55);
+  } else if (type === 'duur') {
+    op(600, 0.55);
+    op(Math.max(1800, ((uren || 1.75) - 0.33) * 3600), 0.75);
+    op(600, 0.50);
+  } else {
+    return null;
+  }
+  return s;
+}
+
+function maakWorkoutBestand(p, formaat, ftp) {
+  const type = String(p.type || '').toLowerCase();
+  const seg = workoutSegmenten(type, p.geplande_uur);
+  if (!seg) return null;
+  const naam = p.datum + ' ' + (p.omschrijving || p.type);
+  if (formaat === 'erg' || formaat === 'mrc') {
+    const isPct = formaat === 'mrc';
+    const regels = [
+      '[COURSE HEADER]',
+      'VERSION = 2',
+      'UNITS = ENGLISH',
+      'FILE NAME = ' + p.datum + '-' + type + '.' + formaat,
+      'DESCRIPTION = ' + naam + ' (FTP ' + ftp + 'W, Fietselfstedentocht 2027)',
+      isPct ? 'MINUTES PERCENT' : 'MINUTES WATTS',
+      '[END COURSE HEADER]',
+      '[COURSE DATA]'
+    ];
+    let t = 0;
+    for (var i = 0; i < seg.length; i++) {
+      t += seg[i].sec;
+      regels.push((Math.round(t / 6) / 10).toFixed(1) + '\t' + (isPct ? Math.round(seg[i].pct * 100) : Math.round(seg[i].pct * ftp)));
+    }
+    regels.push('[END COURSE DATA]');
+    return {bestand: regels.join('\r\n')};
+  }
+  if (formaat === 'zwo') {
+    const regels = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<workout_file>',
+      '  <name>' + escHtml(naam) + '</name>',
+      '  <description>Fietselfstedentocht 2027, type ' + escHtml(p.type) + ', FTP ' + ftp + 'W</description>',
+      '  <sportType>bike</sportType>',
+      '  <workout>'
+    ];
+    for (var k = 0; k < seg.length; k++) {
+      regels.push('    <SteadyState Duration="' + seg[k].sec + '" Power="' + seg[k].pct + '"/>');
+    }
+    regels.push('  </workout>');
+    regels.push('</workout_file>');
+    return {bestand: regels.join('\n')};
+  }
+  return null;
+}
+
 // ---------- Logo uit D1 ----------
 
 async function serveerLogo(env) {
@@ -779,6 +889,7 @@ const CSS = [
   '.coachtekstblok{font-size:13px;line-height:1.5;margin-top:6px}',
   '.coachslot{margin-top:10px;font-size:12px;color:#64748b;text-align:center}',
 '.koersbadge{display:inline-block;font-size:11px;font-weight:700;padding:2px 8px;border-radius:10px;background:#e2e8f0;color:#334155;margin-left:6px;vertical-align:middle}',
+'.dlknop{display:inline-block;font-size:11px;font-weight:700;padding:3px 7px;margin-right:4px;border-radius:8px;background:#e0e7ff;color:#3730a3;text-decoration:none}',
   'details{background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;margin-bottom:10px;box-shadow:0 1px 4px rgba(30,41,59,.06);overflow:hidden}',
   'summary{cursor:pointer;font-weight:700;font-size:14px;padding:14px;-webkit-tap-highlight-color:transparent;list-style-position:inside}',
   'details[open] summary{border-bottom:1px solid #e2e8f0}',
@@ -926,6 +1037,7 @@ const CLIENT_JS = [
   "        '<div class=\"naam\">' + esc(p.omschrijving) + '<div class=\"klein\">' + esc(p.type) +",
   "        (p.opmerking ? ' &middot; ' + esc(p.opmerking) : '') + '</div></div>' +",
   "        '<div class=\"km\">' + fmt(p.geplande_km) + ' km<br><span class=\"klein\">' + fmt(p.geplande_uur) + ' u</span></div>' +",
+  "        (['interval','sweetspot','drempel','duur','herstel'].indexOf((p.type || '').toLowerCase()) >= 0 ? '<a class=\"dlknop\" href=\"/api/workout?id=' + p.id + '&formaat=erg\">ERG</a><a class=\"dlknop\" href=\"/api/workout?id=' + p.id + '&formaat=mrc\">MRC</a><a class=\"dlknop\" href=\"/api/workout?id=' + p.id + '&formaat=zwo\">ZWO</a>' : '') +",
   "        '<button onclick=\"planWeg(' + p.id + ')\">Verwijder</button></div>';",
   "    }",
   "    $('plan').innerHTML = html || '<div class=\"klein\">Nog geen trainingen gepland.</div>';",
@@ -1080,6 +1192,18 @@ const CLIENT_JS = [
   "    laadCoachMail();",
   "  });",
   "}",
+  "function ftpOpslaan(){",
+  "  fetch('/api/ftp', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ftp: $('ftp_waarde').value})}).then(function(r){ return r.json(); }).then(function(r){",
+  "    toast(r.ok ? 'FTP opgeslagen' : 'Opslaan mislukt');",
+  "    laadFtp();",
+  "  });",
+  "}",
+  "function laadFtp(){",
+  "  fetch('/api/ftp').then(function(r){ return r.json(); }).then(function(r){",
+  "    if ($('ftp_waarde')) $('ftp_waarde').value = r.ftp || 200;",
+  "    if ($('ftp_status')) $('ftp_status').textContent = 'FTP: ' + (r.ftp || 200) + ' watt';",
+  "  });",
+  "}",
   "function coachMailTest(){",
   "  var el = $('cm_status');",
   "  if (el) el.textContent = 'Coach draait en testmail wordt verstuurd...';",
@@ -1107,6 +1231,7 @@ const CLIENT_JS = [
   "laadSlaap();",
   "laadCoachAdvies();",
   "laadCoachMail();",
+  "laadFtp();",
   "function laadGarmin(){",
   "  fetch('/api/garmin/sync').then(function(r){ return r.json(); }).then(function(g){",
   "    $('garminstatus').innerHTML = g.gekoppeld ? 'Verbonden als <b>' + esc(g.email) + '</b> (laatste sync: ' + esc(g.laatste_sync) + ')' : 'Nog niet gekoppeld. Vul je Garmin e-mailadres en wachtwoord in en tik op Verbinden.';",
@@ -1230,6 +1355,14 @@ function page() {
     '<button onclick="logoOpslaan()">Opslaan</button>',
     '</div>',
     '<img id="lg_voorbeeld" src="/logo.jpg" alt="huidige logo" style="max-height:120px;border-radius:10px;display:none">',
+    '</div></details>',
+    '<details><summary>FTP &amp; workoutbestanden</summary><div class="inhoud">',
+    '<div class="klein" style="margin-bottom:8px">Je FTP in watt; de .erg-bestanden rekenen hiermee, na je FTP-test van 19 januari pas je hem aan. Download per training in het trainingsschema: ERG (watts), MRC (%FTP) en ZWO (Zwift en andere apps). Voor Wahoo: bestand inladen via de ELEMNT-app of USB-map plans. Voor Tacx: bestand via intervals.icu of TrainingPeaks naar Garmin Connect laten syncen, dan verschijnt de training in de Tacx Training app.</div>',
+    '<div class="form">',
+    '<input type="number" id="ftp_waarde" placeholder="FTP in watt" style="width:120px">',
+    '<button onclick="ftpOpslaan()">Opslaan</button>',
+    '</div>',
+    '<div class="klein" id="ftp_status" style="margin-top:6px"></div>',
     '</div></details>',
     '<details><summary>Coach-e-mail</summary><div class="inhoud">',
     '<div class="klein" style="margin-bottom:8px">Komma-gescheiden lijst van adressen die elke dag om 21:00 de coachanalyse ontvangen.</div>',
