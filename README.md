@@ -46,3 +46,13 @@ deze repo. Zonder eigen geverifieerd domein verstuurt Resend alleen vanaf
 onboarding@resend.dev naar het eigen accountadres; met een geverifieerd
 domein (COACH_MAIL_FROM, bijv. coach@jouwdomein.nl) gaat alles naar
 willekeurige adressen.
+
+## v17 - Voedingsregistratie (29 december 2026)
+
+- Nieuwe pagina op /voeding, direct bereikbaar via de navigatie bovenaan (Dashboard | Voeding | Coach).
+- Barcodescanner in de browser (BarcodeDetector op Android/Chrome, html5-qrcode via CDN als fallback op iPhone/Safari), plus handmatige EAN-invoer.
+- Productenlookup op EAN via Open Food Facts (per 100 g-waarden), resultaat wordt gecached in D1-tabel producten.
+- Vrije tekst ("boterham met kaas") wordt door mistral-small-latest geschat op basis van Nederlandse porties (endpoint /api/voeding/schat).
+- Nieuwe D1-tabellen voeding en producten (worden automatisch aangemaakt door ensureSchema).
+- Dagtotalen (kcal, eiwit, koolhydraten, vet) per geselecteerde datum, daglijst met verwijderen, en kcal/eiwit-balken van de laatste 7 dagen.
+- De dagelijkse coach (21:00) krijgt nu de geregistreerde voeding van de laatste 3 dagen mee in zijn context.
