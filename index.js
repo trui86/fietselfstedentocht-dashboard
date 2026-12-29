@@ -419,7 +419,19 @@ async function handleApi(request, env, url, niveau) {
         langste: conditie.langste,
         reeks: snelreeks.results.slice().reverse()
       },
-      gewicht: gast ? null : {
+      gewicht: gast ? {
+        demo: true,
+        nu: 85.5,
+        doel: 80,
+        delta7: -1.5,
+        delta30: -1.5,
+        reeks: [
+          {datum: '2026-12-06', gewicht_kg: 85.5},
+          {datum: '2026-12-13', gewicht_kg: 85.0},
+          {datum: '2026-12-20', gewicht_kg: 84.5},
+          {datum: '2026-12-27', gewicht_kg: 84.0}
+        ]
+      } : {
         nu: gw.results.length ? gw.results[0].gewicht_kg : null,
         delta7: gw.results.length && g7 ? gw.results[0].gewicht_kg - g7.gewicht_kg : null,
         delta30: gw.results.length && g30 ? gw.results[0].gewicht_kg - g30.gewicht_kg : null,
@@ -482,7 +494,15 @@ async function handleApi(request, env, url, niveau) {
 
   // Gewicht: uitlezen en opslaan
   if (path === '/api/gewicht') {
-    if (gast) return json({ok: false, melding: 'Gewicht niet beschikbaar met deze code.'}, 403);
+    if (gast) {
+      if (request.method !== 'GET') return json({ok: false, melding: 'Gewicht niet beschikbaar met deze code.'}, 403);
+      return json({demo: true, rows: [
+        {datum: '2026-12-06', gewicht_kg: 85.5, notitie: ''},
+        {datum: '2026-12-13', gewicht_kg: 85.0, notitie: ''},
+        {datum: '2026-12-20', gewicht_kg: 84.5, notitie: ''},
+        {datum: '2026-12-27', gewicht_kg: 84.0, notitie: ''}
+      ]});
+    }
     if (request.method === 'POST') {
       const b = await request.json();
       if (b.actie === 'verwijder') {
@@ -1088,9 +1108,8 @@ const CSS = [
 '.topnav{display:flex;gap:6px;margin-left:auto;align-items:center}',
 '.topnav a{padding:6px 14px;border-radius:10px;background:rgba(255,255,255,.15);color:#fff;text-decoration:none;font-size:14px;font-weight:700}',
 '.topnav a.aan{background:#fff;color:#1e293b}',
-'.topnav a.uit{background:none;opacity:.75;padding:4px 2px;line-height:0;display:flex;align-items:center}',
-'.topnav a.uit:hover{opacity:1}',
-'body.gast .form, body.gast .sync, body.gast .gblok, body.gast #dGewicht, body.gast #coachblok{display:none}',
+'.topnav a.uit{background:none;font-size:13px;font-weight:600;opacity:.75;padding:6px 4px}',
+'body.gast .form, body.gast .sync, body.gast #coachblok{display:none}',
   'details{background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;margin-bottom:10px;box-shadow:0 1px 4px rgba(30,41,59,.06);overflow:hidden}',
   'summary{cursor:pointer;font-weight:700;font-size:14px;padding:14px;-webkit-tap-highlight-color:transparent;list-style-position:inside}',
   'details[open] summary{border-bottom:1px solid #e2e8f0}',
@@ -1180,10 +1199,10 @@ const CLIENT_JS = [
   "      $('blokGewicht').innerHTML =",
   "        '<div class=\"metrics\">' +",
   "        metric(fmt(g.nu) + ' kg', 'huidige gewicht') +",
-  "        metric(fmt(88 + (g.nu - 90)) + ' kg', 'doel gewicht 88-90') + '</div>' +",
+  "        (g.demo ? metric(fmt(g.doel) + ' kg', 'doel gewicht') : metric(fmt(88 + (g.nu - 90)) + ' kg', 'doel gewicht 88-90')) + '</div>' +",
   "        '<div class=\"d ' + c7 + '\">\\u25b6 ' + d7 + ' kg in 7 dagen</div>' +",
   "        '<div class=\"d ' + c30 + '\">\\u25b6 ' + d30 + ' kg in 30 dagen</div>' +",
-  "        grafiekGewicht(g.reeks);",
+  "        grafiekGewicht(g.reeks, g.demo ? g.doel : 89);",
   "    } else {",
   "      $('blokGewicht').innerHTML = '<div class=\"klein\">Nog geen metingen. Vul dagelijks je gewicht in onder Gewicht historie.</div>';",
   "    }",
@@ -1198,12 +1217,12 @@ const CLIENT_JS = [
   "    }",
   "  });",
   "}",
-  "function grafiekGewicht(reeks){",
+  "function grafiekGewicht(reeks, doel){",
   "  if (!reeks || reeks.length < 2) return '';",
   "  var dagMs = function(d){ return Date.parse(d + 'T00:00:00Z'); };",
   "  var x0 = dagMs(reeks[0].datum), x1 = Date.parse('2027-05-17T00:00:00Z');",
   "  var huidig = reeks[reeks.length - 1].gewicht_kg;",
-  "  var min = 88, max = huidig, i;",
+  "  var doelw = doel || 89; var min = doelw - 1, max = huidig, i;",
   "  for (i = 0; i < reeks.length; i++) { var v = reeks[i].gewicht_kg; if (v < min) min = v; if (v > max) max = v; }",
   "  var marge = (max - min) * 0.15 || 1; min -= marge; max += marge;",
   "  var W = 300, H = 100;",
@@ -1213,11 +1232,11 @@ const CLIENT_JS = [
   "  for (i = 0; i < reeks.length; i++) pts += X(dagMs(reeks[i].datum)).toFixed(1) + ',' + Y(reeks[i].gewicht_kg).toFixed(1) + ' ';",
   "  for (i2 = 0; i2 <= 2; i2++) { var gv = max - (max - min) * i2 / 2; grid += '<line class=\"gridline\" x1=\"0\" y1=\"' + Y(gv).toFixed(1) + '\" x2=\"' + W + '\" y2=\"' + Y(gv).toFixed(1) + '\"/>'; ylabels += '<span>' + fmt(Math.round(gv)) + '</span>'; }",
   "  var nu = Date.now(); if (nu < x0) nu = x0; if (nu > x1) nu = x1;",
-  "  var doel = Math.max(min, Math.min(max, 89));",
-  "  var ideal = '<line class=\"ideallijn\" x1=\"' + X(nu).toFixed(1) + '\" y1=\"' + Y(Math.max(min, Math.min(max, huidig))).toFixed(1) + '\" x2=\"' + W + '\" y2=\"' + Y(doel).toFixed(1) + '\"/>';",
+  "  var doellijn = Math.max(min, Math.min(max, doelw));",
+  "  var ideal = '<line class=\"ideallijn\" x1=\"' + X(nu).toFixed(1) + '\" y1=\"' + Y(Math.max(min, Math.min(max, huidig))).toFixed(1) + '\" x2=\"' + W + '\" y2=\"' + Y(doellijn).toFixed(1) + '\"/>';",
   "  return '<div class=\"chart\"><div class=\"chartwrap\"><div class=\"ylabels\">' + ylabels + '</div><div class=\"plot\"><svg viewBox=\"0 0 ' + W + ' ' + H + '\" preserveAspectRatio=\"none\">' + grid + ideal + '<polyline points=\"' + pts + '\" fill=\"none\" stroke=\"#7c3aed\" stroke-width=\"2\"/></svg></div></div>' +",
   "    '<div class=\"xlabels\"><span>' + esc(reeks[0].datum.slice(5)) + '</span><span>17-05</span></div>' +",
-  "    '<div class=\"legende\"><span style=\"color:#a78bfa\">- -</span> ideaaltraject naar 89 kg op 17 mei 2027</div></div>';",
+  "    '<div class=\"legende\"><span style=\"color:#a78bfa\">- -</span> ideaaltraject naar ' + fmt(doelw) + ' kg op 17 mei 2027</div></div>';",
   "}",
   "function grafiekSnelheid(reeks){",
   "  if (!reeks || reeks.length < 2) return '';",
@@ -1288,16 +1307,17 @@ const CLIENT_JS = [
   "      '<button class=\"ign' + (a.genegeerd ? ' aan' : '') + '\" onclick=\"act(' + a.id + ',\\'' + (a.genegeerd ? 'activeren' : 'negeren') + '\\')\">' + (a.genegeerd ? 'Terug' : 'Negeren') + '</button>' +",
   "      '<button onclick=\"notitie(' + a.id + ')\">Notitie</button></div>';",
   "  }",
-  "  $('ritten').innerHTML = html;",
+  "  $'ritten'.innerHTML = html;",
   "}",
   "function laadGewicht(){",
   "  fetch('/api/gewicht').then(function(r){ return r.json(); }).then(function(g){",
+  "    var demo = g && g.demo, lijst = demo ? g.rows : g;",
   "    var html = '';",
-  "    for (var i = 0; i < Math.min(g.length, 10); i++) {",
-  "      html += '<div class=\"row\"><div class=\"datum\">' + g[i].datum + '</div>' +",
-  "        '<div class=\"naam\">' + fmt(g[i].gewicht_kg) + ' kg' +",
-  "        (g[i].notitie ? '<div class=\"klein\">' + esc(g[i].notitie) + '</div>' : '') + '</div>' +",
-  "        '<button onclick=\"gewichtWeg(\\'' + g[i].datum + '\\')\">Verwijder</button></div>';",
+  "    for (var i = 0; i < Math.min(lijst.length, 10); i++) {",
+  "      html += '<div class=\"row\"><div class=\"datum\">' + lijst[i].datum + '</div>' +",
+  "        '<div class=\"naam\">' + fmt(lijst[i].gewicht_kg) + ' kg' +",
+  "        (lijst[i].notitie ? '<div class=\"klein\">' + esc(lijst[i].notitie) + '</div>' : '') + '</div>' +",
+  "        (demo ? '' : '<button onclick=\"gewichtWeg(\\'' + lijst[i].datum + '\\')\">Verwijder</button>') + '</div>';",
   "    }",
   "    $('gewichtlijst').innerHTML = html;",
   "  });",
@@ -1845,7 +1865,7 @@ function page(mode, niveau) {
     '</head><body data-pagina=\"' + mode + '\"' + (niveau === 'gast' ? ' class=\"gast\"' : '') + '>',
     '<header>',
     '<img src=\"/logo.jpg\" alt=\"Logo\">',
-    '<nav class=\"topnav\"><a href=\"/\"' + (mode === 'inzicht' ? ' class=\"aan\"' : '') + '>Dashboard</a><a href=\"/voeding\"' + (mode === 'voeding' ? ' class=\"aan\"' : '') + '>Voeding</a>' + (niveau === 'gast' ? '' : '<a href=\"/coach\"' + (mode === 'beheer' ? ' class=\"aan\"' : '') + '>Beheer</a>') + '<a href=\"/logout\" class=\"uit\" title=\"Uitloggen\" aria-label=\"Uitloggen\"><svg width=\"19\" height=\"19\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4\"/><polyline points=\"16 17 21 12 16 7\"/><line x1=\"21\" y1=\"12\" x2=\"9\" y2=\"12\"/></svg></a></nav>',
+    '<nav class=\"topnav\"><a href=\"/\"' + (mode === 'inzicht' ? ' class=\"aan\"' : '') + '>Dashboard</a><a href=\"/voeding\"' + (mode === 'voeding' ? ' class=\"aan\"' : '') + '>Voeding</a>' + (niveau === 'gast' ? '' : '<a href=\"/coach\"' + (mode === 'beheer' ? ' class=\"aan\"' : '') + '>Coach</a>') + '<a href=\"/logout\" class=\"uit\">Uitloggen</a></nav>',
     '</header>',
     '<main>',
     (mode === 'beheer' ? beheerRegels : (mode === 'voeding' ? voedingRegels : hoofdRegels)).join('\n'),
