@@ -21,6 +21,12 @@ async function ensureSchema(env) {
     'CREATE TABLE IF NOT EXISTS logo (id INTEGER PRIMARY KEY, mime TEXT, data TEXT)',
     'CREATE TABLE IF NOT EXISTS coach_advies (datum TEXT PRIMARY KEY, samenvatting TEXT, blokken TEXT, slot TEXT, created_at TEXT)',
     'CREATE TABLE IF NOT EXISTS instellingen (key TEXT PRIMARY KEY, waarde TEXT)'
+,
+    'CREATE TABLE IF NOT EXISTS voeding (id INTEGER PRIMARY KEY AUTOINCREMENT, datum TEXT, tijdstip TEXT, ' +
+    'omschrijving TEXT, bron TEXT DEFAULT \'handmatig\', ean TEXT DEFAULT \'\', portie TEXT DEFAULT \'\', ' +
+    'kcal REAL DEFAULT 0, eiwit REAL DEFAULT 0, koolhydraten REAL DEFAULT 0, vet REAL DEFAULT 0, vezels REAL DEFAULT 0)',
+    'CREATE TABLE IF NOT EXISTS producten (ean TEXT PRIMARY KEY, naam TEXT, merk TEXT, portie TEXT, portie_g REAL, ' +
+    'kcal100 REAL, eiwit100 REAL, koolhydraten100 REAL, vet100 REAL, vezels100 REAL, bron TEXT, updated_at TEXT)'
   ];
   try {
     await env.DB.batch(stmts.map(function(q) { return env.DB.prepare(q); }));
@@ -541,6 +547,108 @@ async function handleApi(request, env, url) {
     return json({ok: true});
   }
 
+
+  // ---------- Voeding (v17): registratie per dag, EAN-lookup en AI-schatting ----------
+  if (path === '/api/voeding') {
+    if (request.method === 'POST') {
+      const b = await request.json();
+      if (b.actie === 'verwijder') {
+        await db.prepare('DELETE FROM voeding WHERE id=?').bind(b.id).run();
+        return json({ok: true});
+      }
+      if (b.actie === 'opslaan') {
+        if (!b.omschrijving) return json({ok: false, melding: 'Vul een omschrijving in.'}, 400);
+        const tijdstip = new Intl.DateTimeFormat('nl-NL', {hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Europe/Amsterdam'}).format(new Date());
+        await db.prepare(
+          'INSERT INTO voeding (datum, tijdstip, omschrijving, bron, ean, portie, kcal, eiwit, koolhydraten, vet, vezels) ' +
+          'VALUES (?,?,?,?,?,?,?,?,?,?,?)'
+        ).bind(b.datum || null, tijdstip, String(b.omschrijving).slice(0, 200), b.bron || 'handmatig', b.ean || '', b.portie || '',
+          +b.kcal || 0, +b.eiwit || 0, +b.koolhydraten || 0, +b.vet || 0, +b.vezels || 0).run();
+        return json({ok: true});
+      }
+      return json({ok: false}, 400);
+    }
+    const datum = url.searchParams.get('datum');
+    const entries = await db.prepare(
+      "SELECT * FROM voeding WHERE datum = COALESCE(?, date('now')) ORDER BY id DESC"
+    ).bind(datum).all();
+    const tot = await db.prepare(
+      "SELECT COALESCE(SUM(kcal),0) kcal, COALESCE(SUM(eiwit),0) eiwit, COALESCE(SUM(koolhydraten),0) koolhydraten, " +
+      "COALESCE(SUM(vet),0) vet, COALESCE(SUM(vezels),0) vezels FROM voeding WHERE datum = COALESCE(?, date('now'))"
+    ).bind(datum).first();
+    const week = await db.prepare(
+      "SELECT datum, SUM(kcal) kcal, SUM(eiwit) eiwit FROM voeding WHERE datum >= date('now','-6 days') GROUP BY datum ORDER BY datum"
+    ).all();
+    return json({ok: true, entries: entries.results, totaal: tot, week: week.results});
+  }
+
+  // Product opzoeken op barcode (EAN): eerst D1-cache, daarna Open Food Facts
+  if (request.method === 'GET' && path.indexOf('/api/product/') === 0) {
+    const ean = path.slice(13).replace(/\D/g, '');
+    if (!ean) return json({ok: false, melding: 'Geen geldige barcode.'}, 400);
+    const cache = await db.prepare('SELECT * FROM producten WHERE ean = ?').bind(ean).first();
+    if (cache) return json({ok: true, bron: cache.bron || 'cache', product: cache});
+    let d = null;
+    try {
+      const off = await fetch('https://world.openfoodfacts.org/api/v2/product/' + ean + '.json?fields=product_name,product_name_nl,brands,serving_size,serving_quantity,nutriments', {
+        headers: {'User-Agent': 'trainingsplan-dashboard/1.0 (https://trainingsplan.ronaldcolijn.workers.dev)'}
+      });
+      if (off.ok) d = await off.json();
+    } catch (e) { d = null; }
+    if (!d || !d.status || !d.product) return json({ok: false, melding: 'Barcode niet gevonden bij Open Food Facts. Vul het product handmatig of via de AI-schatting in.'}, 404);
+    const p = d.product;
+    const n = p.nutriments || {};
+    let kcal = n['energy-kcal_100g'];
+    if (kcal == null && n['energy_100g'] != null) kcal = n['energy_100g'] / 4.184;
+    const naam = p.product_name_nl || p.product_name || '';
+    if (!naam || kcal == null) return json({ok: false, melding: 'Product gevonden, maar zonder voedingswaarden. Vul handmatig in.'}, 404);
+    const r1 = function(v) { return v == null ? 0 : Math.round(v * 10) / 10; };
+    const portieG = p.serving_quantity ? Math.round(Number(p.serving_quantity)) : null;
+    const product = {
+      ean: ean, naam: naam, merk: p.brands || '', portie: p.serving_size || '', portie_g: portieG,
+      kcal100: r1(kcal), eiwit100: r1(n['proteins_100g']), koolhydraten100: r1(n['carbohydrates_100g']),
+      vet100: r1(n['fat_100g']), vezels100: r1(n['fiber_100g']), bron: 'openfoodfacts'
+    };
+    await db.prepare(
+      'INSERT INTO producten (ean, naam, merk, portie, portie_g, kcal100, eiwit100, koolhydraten100, vet100, vezels100, bron, updated_at) ' +
+      "VALUES (?,?,?,?,?,?,?,?,?,?,?,datetime('now')) " +
+      'ON CONFLICT(ean) DO UPDATE SET naam=excluded.naam, merk=excluded.merk, portie=excluded.portie, portie_g=excluded.portie_g, ' +
+      'kcal100=excluded.kcal100, eiwit100=excluded.eiwit100, koolhydraten100=excluded.koolhydraten100, vet100=excluded.vet100, ' +
+      'vezels100=excluded.vezels100, bron=excluded.bron, updated_at=excluded.updated_at'
+    ).bind(product.ean, product.naam, product.merk, product.portie, product.portie_g, product.kcal100, product.eiwit100,
+      product.koolhydraten100, product.vet100, product.vezels100, product.bron).run();
+    return json({ok: true, bron: 'openfoodfacts', product: product});
+  }
+
+  // Vrije tekst ("boterham met kaas") laten schatten door Mistral
+  if (request.method === 'POST' && path === '/api/voeding/schat') {
+    const b = await request.json();
+    const tekst = String(b.tekst || '').trim();
+    if (!tekst) return json({ok: false, melding: 'Vul eerst in wat je hebt gegeten.'}, 400);
+    if (!env.MISTRAL_API_KEY) return json({ok: false, melding: 'MISTRAL_API_KEY ontbreekt.'}, 500);
+    const sys = 'Je bent een Nederlandse voedingsdeskundige. Iemand beschrijft wat hij heeft gegeten, bijvoorbeeld "boterham met kaas" of "2 boterhammen met hagelslag en een glas melk" of "bord pasta bolognese". Schat de voedingswaarden van het GEHELE genoemde met realistische Nederlandse porties (1 boterham = 35 g bruin brood, plak kaas = 30 g, glas melk = 200 ml, bord pasta = 250 g bereid). Antwoord UITSLUITEND met geldige JSON (geen markdown): {"omschrijving":"korte naam","portie":"korte portiebeschrijving","gram":190,"kcal":250,"eiwit":12.5,"koolhydraten":30,"vet":8,"vezels":4,"onderdelen":["2 sneetjes bruin brood","1 plak kaas 30 g"]}. Gram en portie moeten bij de schatting passen; kcal op hele getallen, de rest op 1 decimaal.';
+    const aiRes = await fetch('https://api.mistral.ai/v1/chat/completions', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + env.MISTRAL_API_KEY},
+      body: JSON.stringify({
+        model: 'mistral-small-latest',
+        messages: [{role: 'system', content: sys}, {role: 'user', content: tekst}],
+        max_tokens: 500,
+        temperature: 0.2,
+        response_format: {type: 'json_object'}
+      })
+    });
+    if (!aiRes.ok) return json({ok: false, melding: 'Mistral API fout: ' + aiRes.status}, 500);
+    const ai = await aiRes.json();
+    const bronTekst = ai.choices && ai.choices[0] && ai.choices[0].message ? ai.choices[0].message.content : '';
+    try {
+      const schat = JSON.parse(bronTekst);
+      return json({ok: true, schatting: schat});
+    } catch (e) {
+      return json({ok: false, melding: 'Kon de schatting niet verwerken, probeer het opnieuw.'}, 500);
+    }
+  }
+
   return json({ok: false, melding: 'Onbekend endpoint'}, 404);
 }
 
@@ -569,6 +677,10 @@ async function draaiCoach(env) {
     "SELECT datum, gewicht_kg FROM gewicht WHERE datum >= date('now','-30 days') ORDER BY datum"
   ).all();
   const slaap = await db.prepare('SELECT datum, uren, bedtijd FROM slaap ORDER BY datum DESC LIMIT 14').all();
+
+  const voeding3 = await db.prepare(
+    "SELECT datum, SUM(kcal) kcal, SUM(eiwit) eiwit, SUM(koolhydraten) koolhydraten FROM voeding WHERE datum >= date('now','-2 days') GROUP BY datum ORDER BY datum"
+  ).all();
   const schema = await db.prepare(
     "SELECT datum, omschrijving, type, geplande_km FROM plan WHERE datum >= date('now') ORDER BY datum LIMIT 10"
   ).all();
@@ -607,6 +719,7 @@ async function draaiCoach(env) {
     '- Gewichtstrend laatste 30 dagen: ' + (kgPerWeek === null ? 'te weinig data' : kgPerWeek + ' kg per week (doel: -0,5 tot -0,7 kg/week richting 88-90 kg)') + '.',
     '- Slaap: gemiddeld ' + (s7 === null ? 'geen data' : s7 + ' u laatste 7 nachten') + (sV === null ? '' : ' versus ' + sV + ' u de week ervoor (norm: 7,5-9 u)') + '.',
     '- Slaap registratie (datum, uren, bedtijd): ' + slaap.results.map(function(s){ return s.datum + ' ' + s.uren + 'u ' + s.bedtijd; }).join('; '),
+    '- Voeding geregistreerd (datum: kcal / eiwit g / koolhydraten g): ' + (voeding3.results.length ? voeding3.results.map(function(v){ return v.datum + ': ' + Math.round(v.kcal) + '/' + Math.round(v.eiwit) + '/' + Math.round(v.koolhydraten); }).join('; ') : 'nog niets geregistreerd') + '. Eiwitnorm 1,6-2,4 g/kg; 60-90 g kh/uur op ritten > 2 uur.',
     '- Gewicht (datum, kg): ' + gewicht.results.map(function(g){ return g.datum + ' ' + g.gewicht_kg; }).join('; '),
     '- Ritten (recentste eerst): ' + activiteiten.results.map(function(a){
         return a.datum_lokaal + ' ' + Math.round(a.afstand_km) + 'km ' + (Math.round(a.fietstijd_uur * 10) / 10) + 'u ' +
@@ -908,6 +1021,11 @@ const CSS = [
   '.form input,.form select{background:#ffffff;color:#1e293b;border:1px solid #dbe3ee;border-radius:10px;padding:9px;font-size:16px;-webkit-appearance:none;appearance:none}',
   '.klein{font-size:12px;color:#64748b}',
   '.toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#2563eb;color:#ffffff;padding:10px 18px;border-radius:22px;font-size:13px;font-weight:600;display:none;box-shadow:0 4px 12px rgba(37,99,235,.35)}'
+,
+  '#scanoverlay{position:fixed;inset:0;background:rgba(2,6,23,.94);z-index:100;display:none;align-items:center;justify-content:center;flex-direction:column;gap:12px;color:#fff;padding:20px}',
+  '#scanoverlay .klein{color:#cbd5e1;text-align:center}',
+  '#scanoverlay #scanvideo{width:min(92vw,420px);height:min(45vh,420px);border-radius:12px;overflow:hidden;background:#000}',
+  '#scanoverlay video{width:100%;height:100%;object-fit:cover}'
 ].join('\n');
 
 // Client-JavaScript bewust zonder backticks en ${}, zodat dit bestand
@@ -1321,6 +1439,186 @@ const CLIENT_JS = [
   "if (lgv) { lgv.onload = function(){ if (lgv.naturalWidth > 0) lgv.style.display = 'block'; }; lgv.onerror = function(){ lgv.style.display = 'none'; }; }"
 ].join('\n');
 
+const VOEDING_JS = `
+var vPer100 = null;
+function vandaagStr(){
+  var d = new Date();
+  return d.getFullYear() + '-' + ('0' + (d.getMonth()+1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+}
+function laadVoeding(){
+  var datum = $('v_datum').value || vandaagStr();
+  fetch('/api/voeding?datum=' + encodeURIComponent(datum)).then(function(r){ return r.json(); }).then(function(v){
+    if (!v.ok) return;
+    var t = v.totaal || {};
+    $('voedingsdag').innerHTML = '<div class="metrics">' +
+      metric(fmt0(t.kcal) + ' kcal', 'kilocalorien') +
+      metric(fmt(t.eiwit) + ' g', 'eiwit') + '</div>' +
+      '<div class="metrics" style="margin-top:10px">' +
+      metric(fmt(t.koolhydraten) + ' g', 'koolhydraten') +
+      metric(fmt(t.vet) + ' g', 'vet') + '</div>' +
+      '<div class="mini"><div class="kop">Normen coach</div>Eiwit 1,6-2,4 g/kg per dag &middot; op ritten langer dan 2 uur: 60-90 g koolhydraten per uur</div>';
+    var html = '';
+    for (var i = 0; i < v.entries.length; i++) {
+      var e = v.entries[i];
+      html += '<div class="row"><div class="datum">' + esc(e.tijdstip || '') + '</div>' +
+        '<div class="naam">' + esc(e.omschrijving) +
+        (e.portie ? '<div class="klein">' + esc(e.portie) + '</div>' : '') +
+        '<div class="klein">' + fmt0(e.kcal) + ' kcal &middot; E ' + fmt(e.eiwit) + ' &middot; KH ' + fmt(e.koolhydraten) + ' &middot; V ' + fmt(e.vet) + ' &middot; ' + esc(e.bron) + '</div></div>' +
+        '<button class="ictknop prullen" title="Verwijderen" onclick="voedingWeg(' + e.id + ')">' + PRULLENICOON + '</button></div>';
+    }
+    $('voedingslijst').innerHTML = html || '<div class="klein">Nog niets geregistreerd op deze dag.</div>';
+    var wk = '', maxK = 1;
+    for (var j = 0; j < v.week.length; j++) { if (v.week[j].kcal > maxK) maxK = v.week[j].kcal; }
+    for (var j2 = 0; j2 < v.week.length; j2++) {
+      var w = v.week[j2];
+      var pct = Math.max(2, Math.round(w.kcal / maxK * 100));
+      wk += '<div class="mini"><div class="kop">' + esc(String(w.datum).slice(5)) + ': ' + fmt0(w.kcal) + ' kcal &middot; eiwit ' + fmt(w.eiwit) + ' g</div>' +
+        '<div class="balk" style="background:#e2e8f0"><div style="width:' + pct + '%;background:linear-gradient(90deg,#7c3aed,#a78bfa)"></div></div></div>';
+    }
+    $('voedingsweek').innerHTML = wk || '<div class="klein">Nog geen voedingsdata.</div>';
+  });
+}
+function vfHerbereken(){
+  if (!vPer100) return;
+  var g = Number($('vf_gram').value) || 0;
+  $('vf_kcal').value = Math.round(vPer100.kcal100 * g / 10) / 10;
+  $('vf_eiwit').value = Math.round(vPer100.eiwit100 * g / 10) / 10;
+  $('vf_kh').value = Math.round(vPer100.koolhydraten100 * g / 10) / 10;
+  $('vf_vet').value = Math.round(vPer100.vet100 * g / 10) / 10;
+  $('vf_vezels').value = Math.round(vPer100.vezels100 * g / 10) / 10;
+  $('vf_portie').value = g + ' g';
+}
+function vfToon(naam, portie, gram, kcal, eiwit, kh, vet, vezels, bronTekst){
+  $('v_form').style.display = 'block';
+  $('vf_naam').value = naam || '';
+  $('vf_portie').value = portie || '';
+  $('vf_gram').value = gram == null ? '' : gram;
+  $('vf_kcal').value = kcal; $('vf_eiwit').value = eiwit; $('vf_kh').value = kh; $('vf_vet').value = vet; $('vf_vezels').value = vezels;
+  $('vf_bron').textContent = bronTekst || '';
+  $('vf_naam').focus();
+}
+function eanOpzoeken(ean){
+  ean = String(ean || '').replace(/\D/g, '');
+  if (!ean) return toast('Vul een barcode (EAN) in of scan er een');
+  toast('Product opzoeken...');
+  fetch('/api/product/' + ean).then(function(r){ return r.json(); }).then(function(p){
+    if (!p.ok) {
+      toast(p.melding || 'Niet gevonden');
+      vPer100 = null;
+      vfToon('', '', '', '', '', '', '', '', (p.melding || 'Onbekend product') + ' - vul zelf de waarden in');
+      return;
+    }
+    var pr = p.product;
+    vPer100 = pr;
+    var g = pr.portie_g || 100;
+    var h = function(v100){ return Math.round(v100 * g / 10) / 10; };
+    vfToon(pr.naam, pr.portie || (g + ' g'), g,
+      h(pr.kcal100), h(pr.eiwit100), h(pr.koolhydraten100), h(pr.vet100), h(pr.vezels100),
+      'Per 100 g: ' + fmt(pr.kcal100) + ' kcal / E ' + fmt(pr.eiwit100) + ' / KH ' + fmt(pr.koolhydraten100) + ' / V ' + fmt(pr.vet100) + (pr.merk ? ' / ' + pr.merk : '') + ' (' + p.bron + '). Pas de gram aan, de waarden rekenen mee.');
+    toast('Gevonden: ' + pr.naam);
+  }).catch(function(){ toast('Opzoeken mislukt'); });
+}
+function voedingSchat(){
+  var t = $('v_tekst').value;
+  if (!t) return toast('Typ eerst wat je hebt gegeten');
+  toast('AI schat de voedingswaarden...');
+  fetch('/api/voeding/schat', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({tekst: t})})
+    .then(function(r){ return r.json(); }).then(function(s){
+      if (!s.ok) return toast(s.melding || 'Schatting mislukt');
+      var sc = s.schatting;
+      vPer100 = null;
+      vfToon(sc.omschrijving || t, sc.portie || '', sc.gram || '', sc.kcal, sc.eiwit, sc.koolhydraten, sc.vet, sc.vezels,
+        (sc.onderdelen && sc.onderdelen.length ? 'AI-schatting: ' + sc.onderdelen.join(' + ') : 'AI-schatting, pas gerust aan'));
+      $('v_tekst').value = '';
+    }).catch(function(){ toast('Schatting mislukt'); });
+}
+function voedingOpslaan(){
+  var b = {actie: 'opslaan', datum: $('v_datum').value || vandaagStr(), omschrijving: $('vf_naam').value,
+    bron: vPer100 ? 'barcode' : 'schatting', ean: vPer100 ? vPer100.ean : '', portie: $('vf_portie').value,
+    kcal: $('vf_kcal').value, eiwit: $('vf_eiwit').value, koolhydraten: $('vf_kh').value, vet: $('vf_vet').value, vezels: $('vf_vezels').value};
+  if (!b.omschrijving) return toast('Vul een omschrijving in');
+  if (!b.kcal) return toast('Vul kcal in');
+  fetch('/api/voeding', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(b)}).then(function(r){ return r.json(); }).then(function(r){
+    if (r.ok) { toast('Toegevoegd'); vPer100 = null; $('v_form').style.display = 'none'; laadVoeding(); }
+    else toast(r.melding || 'Opslaan mislukt');
+  });
+}
+function voedingWeg(id){
+  if (!confirm('Dit item verwijderen?')) return;
+  fetch('/api/voeding', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({id: id, actie: 'verwijder'})}).then(function(){ laadVoeding(); });
+}
+function scanSluit(){
+  var ov = $('scanoverlay');
+  if (window.__vStream) { try { window.__vStream.getTracks().forEach(function(t){ t.stop(); }); } catch (e) {} window.__vStream = null; }
+  if (window.__vScanner) { try { window.__vScanner.stop().catch(function(){}); } catch (e) {} window.__vScanner = null; }
+  if (ov) ov.remove();
+}
+function scanGevonden(code){
+  scanSluit();
+  if (navigator.vibrate) try { navigator.vibrate(80); } catch (e) {}
+  toast('Barcode: ' + code);
+  $('v_ean').value = code;
+  eanOpzoeken(code);
+}
+function laadScannerScript(cb){
+  if (window.Html5Qrcode) return cb();
+  var s = document.createElement('script');
+  s.src = 'https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js';
+  s.onload = cb;
+  s.onerror = function(){ scanSluit(); toast('Scanner kon niet laden'); };
+  document.head.appendChild(s);
+}
+function scanBarcode(){
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { toast('Camera niet beschikbaar'); return; }
+  scanSluit();
+  var ov = document.createElement('div');
+  ov.id = 'scanoverlay';
+  ov.innerHTML = '<div style="font-weight:800;font-size:16px">Houd de barcode in beeld</div>' +
+    '<video id="scanvideo" playsinline muted></video>' +
+    '<button class="sync" style="width:60%" onclick="scanSluit()">Annuleren</button>' +
+    '<div class="klein">Werkt het niet? Typ de cijfers onder de streepjescode dan in het EAN-veld.</div>';
+  document.body.appendChild(ov);
+  ov.style.display = 'flex';
+  if ('BarcodeDetector' in window) {
+    navigator.mediaDevices.getUserMedia({video: {facingMode: {ideal: 'environment'}}}).then(function(stream){
+      window.__vStream = stream;
+      var video = $('scanvideo');
+      video.srcObject = stream;
+      video.setAttribute('playsinline', 'true');
+      video.play();
+      var detector = new BarcodeDetector({formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128']});
+      var scanLoop = function(){
+        if (!window.__vStream) return;
+        detector.detect(video).then(function(barcodes){
+          if (barcodes && barcodes.length) return scanGevonden(barcodes[0].rawValue);
+          setTimeout(scanLoop, 250);
+        }).catch(function(){ setTimeout(scanLoop, 400); });
+      };
+      scanLoop();
+    }).catch(function(){ scanSluit(); toast('Geen toegang tot de camera'); });
+    return;
+  }
+  laadScannerScript(function(){
+    try {
+      var vid = $('scanvideo'), div = document.createElement('div');
+      div.id = 'scanvideo';
+      vid.replaceWith(div);
+      var scanner = new Html5Qrcode('scanvideo', {formatsToSupport: [
+        Html5QrcodeSupportedFormats.EAN_13, Html5QrcodeSupportedFormats.EAN_8,
+        Html5QrcodeSupportedFormats.UPC_A, Html5QrcodeSupportedFormats.UPC_E
+      ], verbose: false});
+      window.__vScanner = scanner;
+      scanner.start({facingMode: 'environment'}, {fps: 10}, function(text){ scanGevonden(text); })
+        .catch(function(){ scanSluit(); toast('Scanner kon niet starten'); });
+    } catch (e) { scanSluit(); toast('Scanner niet beschikbaar'); }
+  });
+}
+if (document.body.getAttribute('data-pagina') === 'voeding') {
+  $('v_datum').value = vandaagStr();
+  laadVoeding();
+}
+`;
+
 function page(mode) {
   mode = mode || 'inzicht';
   const beheerRegels = [
@@ -1360,6 +1658,42 @@ function page(mode) {
     '<div class="klein" style="margin-top:8px">Haalt automatisch de slaap van de afgelopen 7 nachten en je gewichtsmetingen op (ook elke nacht om 03:00 via de cron). Je wachtwoord wordt alleen gebruikt om te verbinden en wordt niet opgeslagen. Handmatig ingevoerde metingen worden nooit overschreven.</div>',
     '</div></details>',
   ];
+
+  const voedingRegels = [
+    '<div class="form" style="margin-bottom:12px">',
+    '<input type="date" id="v_datum" onchange="laadVoeding()" style="flex:1;min-width:140px">',
+    '</div>',
+    '<div class="blok paars"><h3>Vandaag</h3><div id="voedingsdag"></div></div>',
+    '<div class="form" style="margin-bottom:10px">',
+    '<button class="sync" style="flex:1;min-width:120px" onclick="scanBarcode()">Scan barcode</button>',
+    '<input id="v_ean" inputmode="numeric" placeholder="EAN handmatig" style="width:130px">',
+    '<button onclick="eanOpzoeken($(\'v_ean\').value)">Zoek</button>',
+    '</div>',
+    '<div class="blok" style="border-top:4px solid #7c3aed">',
+    '<h3 style="background:#7c3aed">Toevoegen</h3>',
+    '<div class="form">',
+    '<input id="v_tekst" placeholder="bijv. boterham met kaas" style="flex:1;min-width:180px" onkeydown="if(event.key===\'Enter\')voedingSchat()">',
+    '<button onclick="voedingSchat()">Schat met AI</button>',
+    '</div>',
+    '<div class="klein">Omschrijf wat je at; de AI schat de voedingswaarden op basis van Nederlandse porties. Verpakte producten: scan de barcode (of typ de EAN), waarden komen uit Open Food Facts.</div>',
+    '<div id="v_form" style="display:none;margin-top:10px">',
+    '<div class="form"><input id="vf_naam" placeholder="Omschrijving" style="flex:1;min-width:160px"></div>',
+    '<div class="form"><input id="vf_portie" placeholder="Portie (bijv. 30 g)" style="flex:1;min-width:140px"><input type="number" id="vf_gram" placeholder="gram" style="width:90px" oninput="vfHerbereken()"></div>',
+    '<div class="form">',
+    '<input type="number" id="vf_kcal" placeholder="kcal" style="width:90px">',
+    '<input type="number" step="0.1" id="vf_eiwit" placeholder="eiwit g" style="width:90px">',
+    '<input type="number" step="0.1" id="vf_kh" placeholder="kh g" style="width:90px">',
+    '<input type="number" step="0.1" id="vf_vet" placeholder="vet g" style="width:90px">',
+    '<input type="number" step="0.1" id="vf_vezels" placeholder="vezels g" style="width:90px">',
+    '<button class="sync" onclick="voedingOpslaan()">Opslaan</button>',
+    '</div>',
+    '<div class="klein" id="vf_bron"></div>',
+    '</div>',
+    '</div>',
+    '<div class="blok" style="border-top:4px solid #2563eb"><h3 style="background:#2563eb">Daglijst</h3><div id="voedingslijst"></div></div>',
+    '<div class="blok" style="border-top:4px solid #16a34a"><h3 style="background:#16a34a">Laatste 7 dagen</h3><div id="voedingsweek"></div></div>',
+  ];
+
   const hoofdRegels = [
     '<div class="hero" id="hero"></div>',
     '<div class="banner" id="banner"></div>',
@@ -1420,21 +1754,21 @@ function page(mode) {
     '<meta name="apple-mobile-web-app-capable" content="yes">',
     '<meta name="apple-mobile-web-app-status-bar-style" content="default">',
     '<meta name="apple-mobile-web-app-title" content="Fietstocht">',
-    '<title>Fietselfstedentocht 2027' + (mode === 'beheer' ? ' - Coach' : '') + '</title>',
+    '<title>Fietselfstedentocht 2027' + (mode === 'beheer' ? ' - Coach' : (mode === 'voeding' ? ' - Voeding' : '')) + '</title>',
     '<link rel="icon" href="/logo.jpg">',
     '<style>' + CSS + '</style>',
     '</head><body data-pagina=\"' + mode + '">',
     '<header>',
-    '<nav class=\"topnav\"><a href=\"/\"' + (mode !== 'beheer' ? ' class=\"aan\"' : '') + '>Dashboard</a><a href=\"/coach\"' + (mode === 'beheer' ? ' class=\"aan\"' : '') + '>Coach</a></nav>',
+    '<nav class="topnav"><a href="/"' + (mode === 'inzicht' ? ' class="aan"' : '') + '>Dashboard</a><a href="/voeding"' + (mode === 'voeding' ? ' class="aan"' : '') + '>Voeding</a><a href="/coach"' + (mode === 'beheer' ? ' class="aan"' : '') + '>Coach</a></nav>',
     '<img src="/logo.jpg" alt="Logo">',
     '<h1>Fietselfstedentocht 2027</h1>',
     '</header>',
     '<main>',
-    (mode === 'beheer' ? beheerRegels : hoofdRegels).join('\n'),
+    (mode === 'beheer' ? beheerRegels : (mode === 'voeding' ? voedingRegels : hoofdRegels)).join('\n'),
     '</main>',
     '<div class="toast" id="toast"></div>',
     '<script>',
-    CLIENT_JS,
+    CLIENT_JS + (mode === 'voeding' ? '\n' + VOEDING_JS : ''),
     '</script></body></html>'
   ].join('\n');
   return new Response(html, {headers: {'Content-Type': 'text/html; charset=utf-8'}});
@@ -1450,6 +1784,7 @@ export default {
     if (url.pathname === '/auth') return handleAuth(request, env, url);
     if (url.pathname.startsWith('/api/')) return handleApi(request, env, url);
     if (url.pathname === '/coach') return page('beheer');
+    if (url.pathname === '/voeding') return page('voeding');
     if (url.pathname === '/beheer') return Response.redirect(url.origin + '/coach', 302);
     return page();
   },
