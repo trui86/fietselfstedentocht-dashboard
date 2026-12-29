@@ -1307,7 +1307,7 @@ const CLIENT_JS = [
   "      '<button class=\"ign' + (a.genegeerd ? ' aan' : '') + '\" onclick=\"act(' + a.id + ',\\'' + (a.genegeerd ? 'activeren' : 'negeren') + '\\')\">' + (a.genegeerd ? 'Terug' : 'Negeren') + '</button>' +",
   "      '<button onclick=\"notitie(' + a.id + ')\">Notitie</button></div>';",
   "  }",
-  "  $'ritten'.innerHTML = html;",
+  "  $('ritten').innerHTML = html;",
   "}",
   "function laadGewicht(){",
   "  fetch('/api/gewicht').then(function(r){ return r.json(); }).then(function(g){",
