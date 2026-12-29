@@ -287,11 +287,87 @@ async function syncGarmin(env) {
   return {ok: slaapN > 0 || gewichtN > 0, slaap: slaapN, gewicht: gewichtN, melding: fouten.join(' | ').slice(0, 300)};
 }
 
-// ---------- API ----------
+// ---------- Toegangscodes ----------
+// Twee codes: de hoofdcodes (secret WACHTWOORD, standaard '1010') geeft volledige
+// toegang; de gastcode (secret GASTCODE, standaard '0000') geeft alleen-lezen toegang
+// zonder gewichtsgegevens. De cookie fietstoken bevat een SHA-256-hash van de code.
 
-async function handleApi(request, env, url) {
+async function sha256hex(s) {
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return Array.from(new Uint8Array(d), function(b) { return b.toString(16).padStart(2, '0'); }).join('');
+}
+
+async function toegang(request, env) {
+  const c = request.headers.get('Cookie') || '';
+  const m = c.match(/(?:^|;\s*)fietstoken=([^;]+)/);
+  if (!m) return null;
+  const t = decodeURIComponent(m[1]);
+  if (t === await sha256hex('fietselfstedentocht2027:' + (env.WACHTWOORD || '1010').trim())) return 'vol';
+  if (t === await sha256hex('fietselfstedentocht2027:' + (env.GASTCODE || '0000').trim())) return 'gast';
+  return null;
+}
+
+function cookieHeader(hash) {
+  return 'fietstoken=' + encodeURIComponent(hash) + '; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax';
+}
+
+function loginPagina(fout) {
+  const html = [
+    '<!DOCTYPE html><html lang="nl"><head>',
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">',
+    '<title>Fietselfstedentocht 2027</title>',
+    '<link rel="icon" href="/logo.jpg">',
+    '<style>',
+    'body{font-family:-apple-system,system-ui,sans-serif;margin:0;background:#0f172a;color:#fff;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}',
+    '.kaart{background:#fff;color:#1e293b;border-radius:16px;padding:28px;width:100%;max-width:340px;box-shadow:0 10px 40px rgba(0,0,0,.4);text-align:center}',
+    'img{width:64px;height:64px;border-radius:14px;object-fit:cover;margin-bottom:12px}',
+    'h1{font-size:18px;margin:0 0 4px}',
+    'p{font-size:13px;color:#64748b;margin:0 0 16px}',
+    'input{width:100%;padding:12px;border:1px solid #cbd5e1;border-radius:10px;font-size:16px;text-align:center;letter-spacing:.2em;margin-bottom:12px;box-sizing:border-box}',
+    'button{width:100%;padding:12px;border:none;border-radius:10px;background:#0f172a;color:#fff;font-size:15px;font-weight:700;cursor:pointer}',
+    '.fout{color:#dc2626;font-size:13px;margin-bottom:10px;display:' + (fout ? 'block' : 'none') + '}',
+    '</style></head><body>',
+    '<div class="kaart">',
+    '<img src="/logo.jpg" alt="Logo">',
+    '<h1>Fietselfstedentocht 2027</h1>',
+    '<p>Vul je toegangscode in</p>',
+    '<div class="fout">Onjuiste code, probeer het opnieuw.</div>',
+    '<form method="post" action="/login">',
+    '<input type="password" name="code" inputmode="numeric" autocomplete="off" placeholder="code" autofocus>',
+    '<button type="submit">Inloggen</button>',
+    '</form>',
+    '</div></body></html>'
+  ].join('');
+  return new Response(html, {headers: {'Content-Type': 'text/html; charset=utf-8'}});
+}
+
+async function handleLogin(request, env) {
+  if (request.method === 'POST') {
+    const body = await request.text();
+    const code = (new URLSearchParams(body).get('code') || '').trim();
+    const hoofdcodes = (env.WACHTWOORD || '1010').trim();
+    const gastcode = (env.GASTCODE || '0000').trim();
+    if (code && (code === hoofdcodes || code === gastcode)) {
+      const hash = await sha256hex('fietselfstedentocht2027:' + code);
+      return new Response(null, {status: 302, headers: {'Location': '/', 'Set-Cookie': cookieHeader(hash)}});
+    }
+    return loginPagina(true);
+  }
+  return loginPagina(false);
+}
+
+
+
+async function handleApi(request, env, url, niveau) {
   const db = env.DB;
   const path = url.pathname;
+  const gast = niveau === 'gast';
+
+  // De gastcode is alleen-lezen
+  if (gast && request.method !== 'GET') {
+    return json({ok: false, melding: 'Met deze code kun je alleen kijken.'}, 403);
+  }
 
   if (path === '/api/dashboard') {
     const tot = await db.prepare(
@@ -321,9 +397,12 @@ async function handleApi(request, env, url) {
       'AND snelheid_km_u IS NOT NULL AND datum_lokaal >= date(\'now\',\'-89 day\') ' +
       'ORDER BY datum_lokaal DESC LIMIT 15'
     ).all();
-    const gw = await db.prepare('SELECT datum, gewicht_kg FROM gewicht ORDER BY datum DESC LIMIT 30').all();
-    const g7 = await db.prepare('SELECT gewicht_kg FROM gewicht WHERE datum <= date(\'now\',\'-6 day\') ORDER BY datum DESC LIMIT 1').first();
-    const g30 = await db.prepare('SELECT gewicht_kg FROM gewicht WHERE datum <= date(\'now\',\'-27 day\') ORDER BY datum DESC LIMIT 1').first();
+    let gw = null, g7 = null, g30 = null;
+    if (!gast) {
+      gw = await db.prepare('SELECT datum, gewicht_kg FROM gewicht ORDER BY datum DESC LIMIT 30').all();
+      g7 = await db.prepare('SELECT gewicht_kg FROM gewicht WHERE datum <= date(\'now\',\'-6 day\') ORDER BY datum DESC LIMIT 1').first();
+      g30 = await db.prepare('SELECT gewicht_kg FROM gewicht WHERE datum <= date(\'now\',\'-27 day\') ORDER BY datum DESC LIMIT 1').first();
+    }
     const sl = await db.prepare('SELECT AVG(uren) gem, MAX(bedtijd) laatst FROM (SELECT uren, bedtijd FROM slaap ORDER BY datum DESC LIMIT 7)').first();
     const komende = await db.prepare(
       'SELECT datum, omschrijving, type, geplande_km, geplande_uur FROM plan WHERE datum > date(\'now\') ORDER BY datum LIMIT 3'
@@ -340,7 +419,7 @@ async function handleApi(request, env, url) {
         langste: conditie.langste,
         reeks: snelreeks.results.slice().reverse()
       },
-      gewicht: {
+      gewicht: gast ? null : {
         nu: gw.results.length ? gw.results[0].gewicht_kg : null,
         delta7: gw.results.length && g7 ? gw.results[0].gewicht_kg - g7.gewicht_kg : null,
         delta30: gw.results.length && g30 ? gw.results[0].gewicht_kg - g30.gewicht_kg : null,
@@ -403,6 +482,7 @@ async function handleApi(request, env, url) {
 
   // Gewicht: uitlezen en opslaan
   if (path === '/api/gewicht') {
+    if (gast) return json({ok: false, melding: 'Gewicht niet beschikbaar met deze code.'}, 403);
     if (request.method === 'POST') {
       const b = await request.json();
       if (b.actie === 'verwijder') {
@@ -445,6 +525,7 @@ async function handleApi(request, env, url) {
     return json({ok: true, samenvatting: advies.samenvatting, blokken: advies.blokken, slot: advies.slot});
   }
   if (path === '/api/coachadvies') {
+    if (gast) return json({ok: false, melding: 'Coachanalyse niet beschikbaar met deze code.'}, 403);
     const row = await db.prepare('SELECT datum, samenvatting, blokken, slot FROM coach_advies ORDER BY datum DESC LIMIT 1').first();
     if (!row) return json({ok: true, leeg: true});
     let blokken = [];
@@ -945,7 +1026,6 @@ const CSS = [
   'body{font-family:-apple-system,system-ui,sans-serif;margin:0;background:#f4f7fb;color:#1e293b;padding-bottom:calc(50px + env(safe-area-inset-bottom))}',
   'header{position:sticky;top:0;background:#0f172a;padding:12px 16px;z-index:5;color:#fff;box-shadow:0 2px 10px rgba(2,6,23,.30);display:flex;align-items:center;gap:12px}',
   'header img{width:46px;height:46px;border-radius:10px;object-fit:cover}',
-  'header h1{font-size:20px;margin:0;font-weight:800;letter-spacing:.02em}',
   'main{padding:14px;max-width:760px;margin:0 auto}',
   '.hero{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:12px}',
   '.kpi{background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:14px;box-shadow:0 1px 4px rgba(30,41,59,.06)}',
@@ -1005,9 +1085,11 @@ const CSS = [
 '.ictknop{background:none;border:none;padding:5px;cursor:pointer;color:#2563eb;line-height:0}',
 '.ictknop.prullen{color:#dc2626}',
 '.ictknop:hover{background:#e2e8f0;border-radius:8px}',
-'.topnav{display:flex;gap:6px;justify-content:center;padding:6px 0 10px}',
+'.topnav{display:flex;gap:6px;margin-left:auto;align-items:center}',
 '.topnav a{padding:6px 14px;border-radius:10px;background:rgba(255,255,255,.15);color:#fff;text-decoration:none;font-size:14px;font-weight:700}',
 '.topnav a.aan{background:#fff;color:#1e293b}',
+'.topnav a.uit{background:none;font-size:13px;font-weight:600;opacity:.75;padding:6px 4px}',
+'body.gast .form, body.gast .sync, body.gast .gblok, body.gast #dGewicht, body.gast #coachblok{display:none}',
   'details{background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;margin-bottom:10px;box-shadow:0 1px 4px rgba(30,41,59,.06);overflow:hidden}',
   'summary{cursor:pointer;font-weight:700;font-size:14px;padding:14px;-webkit-tap-highlight-color:transparent;list-style-position:inside}',
   'details[open] summary{border-bottom:1px solid #e2e8f0}',
@@ -1088,7 +1170,9 @@ const CLIENT_JS = [
   "      '<div class=\"mini\"><div class=\"kop\">Eigen records</div>Langste rit: ' + fmt(langste) + ' km<br>Doel: 235 km aan 28 km/u</div>' +",
   "      grafiekSnelheid(d.conditie.reeks || []);",
   "    var g = d.gewicht;",
-  "    if (g.nu != null) {",
+  "    if (!g) {",
+  "      /* gewicht verborgen voor de gastcode */",
+  "    } else if (g.nu != null) {",
   "      var d7 = g.delta7 == null ? '-' : (g.delta7 > 0 ? '+' : '') + fmt(Math.round(g.delta7*10)/10), d30 = g.delta30 == null ? '-' : (g.delta30 > 0 ? '+' : '') + fmt(Math.round(g.delta30*10)/10);",
   "      var c7 = g.delta7 == null ? 'neutraal' : (g.delta7 <= 0 ? 'goed' : 'slecht');",
   "      var c30 = g.delta30 == null ? 'neutraal' : (g.delta30 <= 0 ? 'goed' : 'slecht');",
@@ -1619,7 +1703,7 @@ if (document.body.getAttribute('data-pagina') === 'voeding') {
 }
 `;
 
-function page(mode) {
+function page(mode, niveau) {
   mode = mode || 'inzicht';
   const beheerRegels = [
     '<details><summary>Logo</summary><div class="inhoud">',
@@ -1701,10 +1785,10 @@ function page(mode) {
     '<div class="blokken">',
     '<div class="blok blauw"><h3>Training</h3><div id="blokTraining"></div></div>',
     '<div class="blok groen"><h3>Conditie</h3><div id="blokConditie"></div></div>',
-    '<div class="blok paars"><h3>Gewicht</h3><div id="blokGewicht"></div></div>',
+    '<div class="blok paars gblok"><h3>Gewicht</h3><div id="blokGewicht"></div></div>',
     '<div class="blok oranje"><h3>Slaap</h3><div id="blokSlaap"></div></div>',
     '</div>',
-    '<div class="blok" style="border-top:4px solid #2563eb">',
+    '<div class="blok" id="coachblok" style="border-top:4px solid #2563eb">',
     '<h3 style="background:#2563eb">Coach</h3>',
     '<button class="sync coachknop" onclick="coach()">Vraag nieuwe coachanalyse op</button>',
     '<div class="klein" style="margin-top:6px">Elke dag om 21:00 maakt de coach automatisch een daganalyse en stuurt die per mail naar de ingestelde adressen (beheer: Coach-e-mail). Het meest recente dagadvies staat hier.</div>',
@@ -1724,7 +1808,7 @@ function page(mode) {
     '<input type="number" id="p_uur" placeholder="uur" style="width:70px">',
     '<button onclick="planOpslaan()">Toevoegen</button>',
     '</div></div></details>',
-    '<details><summary>Gewicht historie</summary><div class="inhoud">',
+    '<details id="dGewicht"><summary>Gewicht historie</summary><div class="inhoud">',
     '<div class="form">',
     '<input type="date" id="g_datum" placeholder="Datum">',
     '<input type="number" step="0.1" id="g_waarde" placeholder="kg" style="width:80px">',
@@ -1757,11 +1841,10 @@ function page(mode) {
     '<title>Fietselfstedentocht 2027' + (mode === 'beheer' ? ' - Coach' : (mode === 'voeding' ? ' - Voeding' : '')) + '</title>',
     '<link rel="icon" href="/logo.jpg">',
     '<style>' + CSS + '</style>',
-    '</head><body data-pagina=\"' + mode + '">',
+    '</head><body data-pagina=\"' + mode + '\"' + (niveau === 'gast' ? ' class=\"gast\"' : '') + '>',
     '<header>',
-    '<nav class="topnav"><a href="/"' + (mode === 'inzicht' ? ' class="aan"' : '') + '>Dashboard</a><a href="/voeding"' + (mode === 'voeding' ? ' class="aan"' : '') + '>Voeding</a><a href="/coach"' + (mode === 'beheer' ? ' class="aan"' : '') + '>Coach</a></nav>',
-    '<img src="/logo.jpg" alt="Logo">',
-    '<h1>Fietselfstedentocht 2027</h1>',
+    '<img src=\"/logo.jpg\" alt=\"Logo\">',
+    '<nav class=\"topnav\"><a href=\"/\"' + (mode === 'inzicht' ? ' class=\"aan\"' : '') + '>Dashboard</a><a href=\"/voeding\"' + (mode === 'voeding' ? ' class=\"aan\"' : '') + '>Voeding</a>' + (niveau === 'gast' ? '' : '<a href=\"/coach\"' + (mode === 'beheer' ? ' class=\"aan\"' : '') + '>Coach</a>') + '<a href=\"/logout\" class=\"uit\">Uitloggen</a></nav>',
     '</header>',
     '<main>',
     (mode === 'beheer' ? beheerRegels : (mode === 'voeding' ? voedingRegels : hoofdRegels)).join('\n'),
@@ -1782,11 +1865,21 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === '/logo.jpg') return serveerLogo(env);
     if (url.pathname === '/auth') return handleAuth(request, env, url);
-    if (url.pathname.startsWith('/api/')) return handleApi(request, env, url);
-    if (url.pathname === '/coach') return page('beheer');
-    if (url.pathname === '/voeding') return page('voeding');
+    if (url.pathname === '/login') return handleLogin(request, env);
+    if (url.pathname === '/logout') return new Response(null, {status: 302, headers: {'Location': '/login', 'Set-Cookie': 'fietstoken=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax'}});
+    const niveau = await toegang(request, env);
+    if (!niveau) {
+      if (url.pathname.startsWith('/api/')) return json({ok: false, melding: 'Niet ingelogd'}, 401);
+      return Response.redirect(url.origin + '/login', 302);
+    }
+    if (url.pathname.startsWith('/api/')) return handleApi(request, env, url, niveau);
+    if (url.pathname === '/coach') {
+      if (niveau === 'gast') return Response.redirect(url.origin + '/', 302);
+      return page('beheer');
+    }
+    if (url.pathname === '/voeding') return page('voeding', niveau);
     if (url.pathname === '/beheer') return Response.redirect(url.origin + '/coach', 302);
-    return page();
+    return page('inzicht', niveau);
   },
   async scheduled(event, env) {
     await ensureSchema(env);
