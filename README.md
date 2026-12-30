@@ -78,3 +78,9 @@ willekeurige adressen.
   97 kg richting 89 kg) en Slaap (gem. 7 nachten t.o.v. 7,5 uur). Per as
   staat de actuele waarde naast het diagram; zonder data ligt de as op de
   rand ("geen data").
+
+## Versie 21: tellerpagina + opgeschoonde hoofdpagina (30 december 2026)
+- Commit op main (index.js); auto-deploy via Cloudflare Workers Builds.
+- Hoofdpagina: KPI-rij (totaal gereden, ritten, fietstijd, gem. snelheid) verwijderd; trends herleid tot alleen "Deze maand"; de weekdelta (pijl ▲/▼) staat nu als trendpijl binnen het Trainingsblok bij "deze week".
+- Nieuwe pagina /teller (nav-icoon tussen Dashboard en Voeding, ook zichtbaar voor gastcode): vier oranje tellerblokken (Totaal gereden, Fietstijd, Ritten, Afgelopen jaar) met mechanische odometers: cijferstrips 0-9 die van 0 naar de stand doorrollen (tijdens de overgang half oud/half nieuw cijfer in beeld), decimalen als statisch cijfer achter de komma, ritten als 3-cijferige teller (037).
+- Client-init per pagina nu expliciet: beheer / teller / overige (inzicht); voeding loopt niet meer door de dashboard-init (eerdere latente crash-gevoeligheid weg).
