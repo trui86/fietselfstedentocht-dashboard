@@ -34,6 +34,86 @@ async function ensureSchema(env) {
   } catch (e) { /* volgende request probeert opnieuw */ }
 }
 
+// ---------- Fitdays-import: .xlsx (zip + XML) in de Worker zelf uitlezen ----------
+
+async function zipBestand(buf, naam) {
+  const b = new Uint8Array(buf);
+  const dv = function (o) { return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16)) + b[o + 3] * 0x1000000; };
+  let eocd = -1;
+  for (let i = b.length - 22; i >= 0 && i >= b.length - 66000; i--) {
+    if (b[i] === 0x50 && b[i + 1] === 0x4b && b[i + 2] === 0x05 && b[i + 3] === 0x06) { eocd = i; break; }
+  }
+  if (eocd < 0) return null;
+  const n = b[eocd + 10] | (b[eocd + 11] << 8);
+  let p = dv(eocd + 16);
+  for (let i = 0; i < n; i++) {
+    if (dv(p) !== 0x02014b50) return null;
+    const meth = b[p + 10] | (b[p + 11] << 8);
+    const csize = dv(p + 20);
+    const naamLen = b[p + 28] | (b[p + 29] << 8);
+    const extraLen = b[p + 30] | (b[p + 31] << 8);
+    const commLen = b[p + 32] | (b[p + 33] << 8);
+    const lho = dv(p + 42);
+    const dezeNaam = new TextDecoder().decode(b.slice(p + 46, p + 46 + naamLen));
+    if (dezeNaam === naam) {
+      const lNaam = b[lho + 26] | (b[lho + 27] << 8);
+      const lExtra = b[lho + 28] | (b[lho + 29] << 8);
+      const start = lho + 30 + lNaam + lExtra;
+      const data = b.slice(start, start + csize);
+      if (meth === 0) return data; // niet gecomprimeerd
+      const uit = await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer();
+      return new Uint8Array(uit);
+    }
+    p += 46 + naamLen + extraLen + commLen;
+  }
+  return null;
+}
+
+function parseSharedStrings(xml) {
+  const lijst = [];
+  const siRe = /<si>([\s\S]*?)<\/si>/g;
+  let m;
+  while ((m = siRe.exec(xml))) {
+    let s = '';
+    const tRe = /<t[^>]*>([\s\S]*?)<\/t>/g;
+    let t;
+    while ((t = tRe.exec(m[1]))) s += t[1];
+    lijst.push(s);
+  }
+  return lijst;
+}
+
+function celWaarde(celXml) {
+  const vm = celXml.match(/<v>([\s\S]*?)<\/v>/);
+  if (vm) return vm[1];
+  const im = celXml.match(/<is>[\s\S]*?<t[^>]*>([\s\S]*?)<\/t>/);
+  if (im) return im[1];
+  const sm = celXml.match(/<t[^>]*>([\s\S]*?)<\/t>/);
+  if (sm) return sm[1];
+  return '';
+}
+
+function sheetRijen(xml, shared) {
+  const rijen = [];
+  const rowRe = /<row[^>]*>([\s\S]*?)<\/row>/g;
+  let rm;
+  while ((rm = rowRe.exec(xml))) {
+    const rij = {};
+    const celRe = /<c ([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
+    let cm;
+    while ((cm = celRe.exec(rm[1]))) {
+      const rRef = cm[1].match(/r="([A-Z]+)\d+"/);
+      if (!rRef) continue;
+      const t = (cm[1].match(/ t="([^"]+)"/) || [])[1];
+      let waarde = celWaarde(cm[2] || '');
+      if (t === 's') waarde = shared[Number(waarde)] || '';
+      rij[rRef[1]] = waarde;
+    }
+    rijen.push(rij);
+  }
+  return rijen;
+}
+
 // ---------- Strava helpers ----------
 
 async function getAccessToken(env, db) {
@@ -520,6 +600,61 @@ async function handleApi(request, env, url, niveau) {
     }
     const result = await db.prepare('SELECT * FROM gewicht ORDER BY datum DESC').all();
     return json(result.results);
+  }
+
+  // Fitdays-import: geuploade .xlsx met weegschaal-metingen in de gewicht-tabel.
+  // Per dag wordt alleen de laatste meting overgehouden; bestaande dagen worden
+  // niet gedupliceerd (upsert per datum) en foutieve metingen (bv een kind op
+  // de weegschaal, buiten 40-250 kg) worden overgeslagen.
+  if (request.method === 'POST' && path === '/api/gewicht/import') {
+    let form;
+    try { form = await request.formData(); } catch (e) { return json({ok: false, melding: 'Kon het bestand niet lezen.'}, 400); }
+    const bestand = form.get('bestand');
+    if (!bestand || typeof bestand === 'string') return json({ok: false, melding: 'Kies een .xlsx-export van de weegschaal.'}, 400);
+    const bytes = await bestand.arrayBuffer();
+    const sheetBytes = await zipBestand(bytes, 'xl/worksheets/sheet1.xml');
+    if (!sheetBytes) return json({ok: false, melding: 'Dit lijkt geen geldig .xlsx-bestand.'}, 400);
+    const sharedBytes = await zipBestand(bytes, 'xl/sharedStrings.xml');
+    const shared = sharedBytes ? parseSharedStrings(new TextDecoder().decode(sharedBytes)) : [];
+    const rijen = sheetRijen(new TextDecoder().decode(sheetBytes), shared);
+    if (!rijen.length) return json({ok: false, melding: 'Geen metingen gevonden in het bestand.'}, 400);
+    const kop = rijen[0];
+    let kolTijd = null, kolGewicht = null;
+    for (const k in kop) {
+      if (kop[k] === 'Tijd') kolTijd = k;
+      if (kop[k] === 'Gewicht') kolGewicht = k;
+    }
+    if (!kolTijd || !kolGewicht) return json({ok: false, melding: 'Kolommen Tijd/Gewicht niet gevonden (verwacht een Fitdays-export).'}, 400);
+    const perDag = {};
+    for (let i = 1; i < rijen.length; i++) {
+      const r = rijen[i];
+      const m = String(r[kolTijd] || '').match(/(\d{2})\/(\d{2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2}))?/);
+      const kg = parseFloat(String(r[kolGewicht] || '').replace(',', '.'));
+      if (!m || !isFinite(kg) || kg < 40 || kg > 250) continue;
+      const datum = m[3] + '-' + m[2] + '-' + m[1];
+      const tijd = (m[4] != null) ? String(m[4]).padStart(2, '0') + ':' + m[5] : '00:00';
+      if (!perDag[datum] || tijd >= perDag[datum].tijd) perDag[datum] = {tijd: tijd, kg: kg};
+    }
+    const datums = Object.keys(perDag);
+    if (!datums.length) return json({ok: false, melding: 'Geen geldige metingen in het bestand.'}, 400);
+    const bestaand = {};
+    const ex = await db.prepare('SELECT datum, gewicht_kg FROM gewicht').all();
+    for (const r of ex.results) bestaand[r.datum] = r.gewicht_kg;
+    let toegevoegd = 0, bijgewerkt = 0, ongewijzigd = 0;
+    const stmts = [];
+    for (const d of datums) {
+      const kg = perDag[d].kg;
+      if (!(d in bestaand)) {
+        toegevoegd++;
+        stmts.push(db.prepare("INSERT INTO gewicht (datum, gewicht_kg, notitie) VALUES (?,?,'Fitdays-import')").bind(d, kg));
+      } else if (Math.abs((bestaand[d] || 0) - kg) > 0.001) {
+        bijgewerkt++;
+        stmts.push(db.prepare('UPDATE gewicht SET gewicht_kg=? WHERE datum=?').bind(kg, d));
+      } else ongewijzigd++;
+    }
+    if (stmts.length) await db.batch(stmts);
+    return json({ok: true, dagen: datums.length, toegevoegd: toegevoegd, bijgewerkt: bijgewerkt,
+      ongewijzigd: ongewijzigd, overslagen: rijen.length - 1 - datums.length});
   }
 
   // Slaap: uitlezen en opslaan (Garmin heeft geen persoonlijke API, dus handmatig)
@@ -1426,6 +1561,18 @@ const CLIENT_JS = [
   "  if (!b.datum || !b.gewicht_kg) return toast('Vul datum en gewicht in');",
   "  fetch('/api/gewicht', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(b)}).then(function(){ laadGewicht(); laadDash(); });",
   "}",
+  "function fitdaysImport(){",
+  "  var f = $('g_file').files[0];",
+  "  if (!f) return toast('Kies eerst het Fitdays-exportbestand (.xlsx)');",
+  "  var fd = new FormData(); fd.append('bestand', f);",
+  "  toast('Bezig met importeren...');",
+  "  fetch('/api/gewicht/import', {method:'POST', body: fd}).then(function(r){ return r.json(); }).then(function(res){",
+  "    if (!res.ok) return toast(res.melding || 'Import mislukt');",
+  "    toast('Import klaar: ' + res.toegevoegd + ' nieuw, ' + res.bijgewerkt + ' bijgewerkt, ' + res.ongewijzigd + ' bestond al' + (res.overslagen ? (', ' + res.overslagen + ' ongeldig') : ''));",
+  "    $('g_file').value = '';",
+  "    laadGewicht(); laadDash();",
+  "  }).catch(function(){ toast('Import mislukt'); });",
+  "}",
   "function gewichtWeg(datum){",
   "  if (!confirm('Meting van ' + datum + ' verwijderen?')) return;",
   "  fetch('/api/gewicht', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({datum: datum, actie:'verwijder'})}).then(function(){ laadGewicht(); laadDash(); });",
@@ -1922,6 +2069,10 @@ function page(mode, niveau) {
     '<input type="number" step="0.1" id="g_waarde" placeholder="kg" style="width:80px">',
     '<input id="g_notitie" placeholder="Notitie (optioneel)" style="flex:1;min-width:120px">',
     '<button onclick="gewichtOpslaan()">Opslaan</button>',
+    '</div>',
+    '<div class="form">',
+    '<input type="file" id="g_file" accept=".xlsx" title="Fitdays-export" style="flex:1;min-width:150px">',
+    '<button onclick="fitdaysImport()" title="Excel-export van de Fitdays-weegschaal importeren">Importeer Fitdays</button>',
     '</div>',
     '<div id="gewichtlijst"></div></div></details>',
     '<details><summary>Slaap historie</summary><div class="inhoud">',
