@@ -404,6 +404,8 @@ async function handleApi(request, env, url, niveau) {
       g30 = await db.prepare('SELECT gewicht_kg FROM gewicht WHERE datum <= date(\'now\',\'-27 day\') ORDER BY datum DESC LIMIT 1').first();
     }
     const sl = await db.prepare('SELECT AVG(uren) gem, MAX(bedtijd) laatst FROM (SELECT uren, bedtijd FROM slaap ORDER BY datum DESC LIMIT 7)').first();
+    let ftpRow = null;
+    try { ftpRow = await db.prepare("SELECT waarde FROM instellingen WHERE key = 'ftp'").first(); } catch (e) { ftpRow = null; }
     const komende = await db.prepare(
       'SELECT datum, omschrijving, type, geplande_km, geplande_uur FROM plan WHERE datum > date(\'now\') ORDER BY datum LIMIT 3'
     ).all();
@@ -438,6 +440,7 @@ async function handleApi(request, env, url, niveau) {
         reeks: gw.results.slice().reverse()
       },
       slaap: {gem7: sl ? sl.gem : null, laatst: sl ? sl.laatst : null},
+      ftp: ftpRow ? Number(ftpRow.waarde) : 200,
       komende: komende.results
     });
   }
@@ -1234,8 +1237,8 @@ const CLIENT_JS = [
   "  var scores = [",
   "    { naam: 'Training', score: d.planweek_km > 0 ? clampPct(d.week.km / d.planweek_km * 100) : null,",
   "      tekst: d.planweek_km > 0 ? fmt(d.week.km) + ' / ' + fmt(d.planweek_km) + ' km' : 'geen schema' },",
-  "    { naam: 'Snelheid', score: d.conditie.snelheid ? clampPct(d.conditie.snelheid / 28 * 100) : null,",
-  "      tekst: d.conditie.snelheid ? fmt(d.conditie.snelheid) + ' / 28 km/u' : 'geen data' },",
+  "    { naam: 'FTP', score: d.ftp ? clampPct(d.ftp / 260 * 100) : null,",
+  "      tekst: d.ftp ? fmt0(d.ftp) + ' / 260 W' : 'geen FTP' },",
   "    { naam: 'Lange rit', score: langste > 0 ? clampPct(langste / verwachtLang * 100) : null,",
   "      tekst: langste > 0 ? fmt(langste) + ' / ' + fmt(Math.round(verwachtLang)) + ' km' : 'geen ritten' },",
   "    { naam: 'Gewicht', score: (d.gewicht && d.gewicht.nu != null) ? clampPct((97 - d.gewicht.nu) / (97 - 89) * 100) : null,",
@@ -1803,7 +1806,7 @@ const UITLOGICOON = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none"
 // beheer = tandwiel, Strava-sync = sync-pijlen.
 const SVG_OPEN = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">';
 const DASHICOON = SVG_OPEN + '<line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>';
-const VOEDINGICOON = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><g stroke-width="2.5" transform="translate(4.8 4.8) scale(0.6)"><path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2"/><path d="M7 2v20"/><path d="M21 15V2a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3z"/><path d="M21 15v7"/></g></svg>';
+const VOEDINGICOON = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="0.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><g stroke-width="1.25" transform="translate(4.8 4.8) scale(0.6)"><path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2"/><path d="M7 2v20"/><path d="M21 15V2a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3z"/><path d="M21 15v7"/></g></svg>';
 const BEHEERICOON = SVG_OPEN + '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
 const SYNCICOON = SVG_OPEN + '<polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10"/><path d="M20.49 15a9 9 0 0 1-14.85 3.36L1 14"/></svg>';
 
