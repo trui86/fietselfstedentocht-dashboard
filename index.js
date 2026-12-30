@@ -1221,8 +1221,8 @@ const CLIENT_JS = [
   "        '<div class=\"mini\"><div class=\"kop\">Doel</div>7,5-8 uur en vóór 23:00 naar bed</div>';",
   "    } else {",
   "      $('blokSlaap').innerHTML = '<div class=\"klein\">Nog geen slaapregistraties. Vul ze dagelijks in onder Slaap historie.</div>';",
-  "    tekenRadar(d);",
   "    }",
+  "    try { tekenRadar(d); } catch (e) { /* radar mag de rest van het dashboard niet breken */ }",
   "  });",
   "}",
   "function clampPct(v){ return Math.max(0, Math.min(100, v)); }",
@@ -1797,7 +1797,7 @@ const UITLOGICOON = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none"
 // beheer = tandwiel, Strava-sync = sync-pijlen.
 const SVG_OPEN = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">';
 const DASHICOON = SVG_OPEN + '<line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>';
-const VOEDINGICOON = SVG_OPEN + '<path d="M2.5 8.5a6 5 0 0 1 12 0"/><line x1="2" y1="8.5" x2="15" y2="8.5"/><path d="M2.5 11.5l2.5-1.5 2.5 1.5 2.5-1.5 2.5 1.5"/><line x1="2" y1="14.5" x2="15" y2="14.5"/><line x1="3.5" y1="17" x2="13.5" y2="17"/><path d="M17.5 3.5h5.2l-.9 15.5a1 1 0 0 1-1 .9h-1.4a1 1 0 0 1-1-.9z"/><line x1="18.1" y1="11" x2="22.1" y2="11"/></svg>';
+const VOEDINGICOON = SVG_OPEN + '<path d="M3.5 20c0-8.5 3.4-14.5 8.5-14.5S20.5 11.5 20.5 20z"/><path d="M6.5 20c0-6.5 2.4-10.5 5.5-10.5S17.5 13.5 17.5 20"/><circle cx="10.5" cy="16" r=".7" fill="currentColor" stroke="none"/><circle cx="13.5" cy="18" r=".7" fill="currentColor" stroke="none"/><circle cx="12.5" cy="14.5" r=".7" fill="currentColor" stroke="none"/></svg>';
 const BEHEERICOON = SVG_OPEN + '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
 const SYNCICOON = SVG_OPEN + '<polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10"/><path d="M20.49 15a9 9 0 0 1-14.85 3.36L1 14"/></svg>';
 
