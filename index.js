@@ -1106,9 +1106,16 @@ const CSS = [
 '.ictknop.prullen{color:#dc2626}',
 '.ictknop:hover{background:#e2e8f0;border-radius:8px}',
 '.topnav{display:flex;gap:6px;margin-left:auto;align-items:center}',
-'.topnav a{padding:6px 14px;border-radius:10px;background:rgba(255,255,255,.15);color:#fff;text-decoration:none;font-size:14px;font-weight:700}',
+'.topnav a{padding:6px 9px;border-radius:10px;background:rgba(255,255,255,.15);color:#fff;text-decoration:none;font-size:14px;font-weight:700;display:inline-flex;align-items:center;line-height:0}',
 '.topnav a.aan{background:#fff;color:#1e293b}',
 '.topnav a.uit{background:none;font-weight:600;opacity:.75;padding:6px 8px;display:inline-flex;align-items:center;line-height:0}',
+'.topnav .topnav-sync{border:none;border-radius:10px;background:rgba(255,255,255,.15);color:#fff;cursor:pointer;padding:6px 9px;display:inline-flex;align-items:center;line-height:0}',
+'.topnav .topnav-sync:hover{background:rgba(255,255,255,.3)}',
+'.topnav .topnav-sync.draait svg{animation:syncdraai 1s linear infinite}',
+'@keyframes syncdraai{to{transform:rotate(360deg)}}',
+'.radarwrap{margin:0 auto;max-width:420px}',
+'.radarlegenda{font-size:12px;color:#64748b;text-align:center;margin-top:6px}',
+'.radarlegenda b{color:#1e293b}',
 'body.gast .form, body.gast .sync, body.gast #coachblok{display:none}',
   'details{background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;margin-bottom:10px;box-shadow:0 1px 4px rgba(30,41,59,.06);overflow:hidden}',
   'summary{cursor:pointer;font-weight:700;font-size:14px;padding:14px;-webkit-tap-highlight-color:transparent;list-style-position:inside}',
@@ -1214,8 +1221,65 @@ const CLIENT_JS = [
   "        '<div class=\"mini\"><div class=\"kop\">Doel</div>7,5-8 uur en vóór 23:00 naar bed</div>';",
   "    } else {",
   "      $('blokSlaap').innerHTML = '<div class=\"klein\">Nog geen slaapregistraties. Vul ze dagelijks in onder Slaap historie.</div>';",
+  "    tekenRadar(d);",
   "    }",
   "  });",
+  "}",
+  "function clampPct(v){ return Math.max(0, Math.min(100, v)); }",
+  "function radarscores(d){",
+  "  var start = Date.parse('2026-12-28T00:00:00Z'), einde = Date.parse('2027-05-17T00:00:00Z'), nu = Date.now();",
+  "  var weeks = Math.max(0, (nu - start) / (7 * 24 * 3600 * 1000));",
+  "  var verwachtLang = Math.max(30, 235 * Math.min(weeks, 20) / 20);",
+  "  var langste = d.conditie.langste || 0;",
+  "  var scores = [",
+  "    { naam: 'Training', score: d.planweek_km > 0 ? clampPct(d.week.km / d.planweek_km * 100) : null,",
+  "      tekst: d.planweek_km > 0 ? fmt(d.week.km) + ' van ' + fmt(d.planweek_km) + ' km' : 'geen schema' },",
+  "    { naam: 'Snelheid', score: d.conditie.snelheid ? clampPct(d.conditie.snelheid / 28 * 100) : null,",
+  "      tekst: d.conditie.snelheid ? fmt(d.conditie.snelheid) + ' van 28 km/u' : 'geen data' },",
+  "    { naam: 'Lange rit', score: langste > 0 ? clampPct(langste / verwachtLang * 100) : null,",
+  "      tekst: langste > 0 ? fmt(langste) + ' van ' + fmt(Math.round(verwachtLang)) + ' km' : 'geen ritten' },",
+  "    { naam: 'Gewicht', score: (d.gewicht && d.gewicht.nu != null) ? clampPct((97 - d.gewicht.nu) / (97 - 89) * 100) : null,",
+  "      tekst: (d.gewicht && d.gewicht.nu != null) ? fmt(d.gewicht.nu) + ' kg (doel 89)' : 'geen metingen' },",
+  "    { naam: 'Slaap', score: d.slaap.gem7 != null ? clampPct(d.slaap.gem7 / 7.5 * 100) : null,",
+  "      tekst: d.slaap.gem7 != null ? fmt(Math.round(d.slaap.gem7 * 10) / 10) + ' van 7,5 u' : 'geen metingen' }",
+  "  ];",
+  "  for (var i = 0; i < scores.length; i++) { scores[i].waarde = scores[i].score == null ? null : 100 - scores[i].score; }",
+  "  return scores;",
+  "}",
+  "function tekenRadar(d){",
+  "  var el = $('radar'); if (!el) return;",
+  "  var sc = radarscores(d);",
+  "  var n = sc.length, W = 340, H = 310, cx = W / 2, cy = H / 2 + 2, R = 92;",
+  "  var punt = function(i, frac){ var a = -Math.PI / 2 + i * 2 * Math.PI / n; return [cx + Math.cos(a) * R * frac, cy + Math.sin(a) * R * frac]; };",
+  "  var s = '<svg viewBox=\"0 0 ' + W + ' ' + H + '\" style=\"width:100%;height:auto\" role=\"img\" aria-label=\"Doelradar\">';",
+  "  for (var ring = 1; ring <= 4; ring++) {",
+  "    var f = ring / 4, poly = '';",
+  "    for (var i = 0; i < n; i++) { var p = punt(i, f); poly += (i ? ' ' : '') + p[0].toFixed(1) + ',' + p[1].toFixed(1); }",
+  "    s += '<polygon points=\"' + poly + '\" fill=\"' + (ring % 2 ? '#f1f5f9' : '#ffffff') + '\" stroke=\"#cbd5e1\" stroke-width=\"1\"/>';",
+  "  }",
+  "  for (var i = 0; i < n; i++) {",
+  "    var p = punt(i, 1);",
+  "    s += '<line x1=\"' + cx + '\" y1=\"' + cy + '\" x2=\"' + p[0].toFixed(1) + '\" y2=\"' + p[1].toFixed(1) + '\" stroke=\"#cbd5e1\" stroke-width=\"1\"/>';",
+  "  }",
+  "  var kleuren = ['#22c55e','#84cc16','#eab308','#f97316','#ef4444'];",
+  "  var poly = '';",
+  "  for (var i = 0; i < n; i++) {",
+  "    var f = sc[i].waarde == null ? 1 : sc[i].waarde / 100;",
+  "    var p = punt(i, f); poly += (i ? ' ' : '') + p[0].toFixed(1) + ',' + p[1].toFixed(1);",
+  "    s += '<circle cx=\"' + p[0].toFixed(1) + '\" cy=\"' + p[1].toFixed(1) + '\" r=\"3.5\" fill=\"' + kleuren[Math.min(4, Math.floor(f * 5))] + '\"/>';",
+  "  }",
+  "  s += '<polygon points=\"' + poly + '\" fill=\"rgba(37,99,235,.15)\" stroke=\"#2563eb\" stroke-width=\"2\" stroke-linejoin=\"round\"/>';",
+  "  for (var i = 0; i < n; i++) {",
+  "    var p = punt(i, 1.22), anker = 'middle';",
+  "    if (p[0] < cx - 12) anker = 'end'; else if (p[0] > cx + 12) anker = 'start';",
+  "    s += '<text x=\"' + p[0].toFixed(1) + '\" y=\"' + (p[1] + 4).toFixed(1) + '\" text-anchor=\"' + anker + '\" font-size=\"12\" font-weight=\"700\" fill=\"#1e293b\">' + esc(sc[i].naam) + '</text>';",
+  "    var q = punt(i, 1.34);",
+  "    var qy = q[1] + 13; if (q[1] > cy + 45) qy = q[1] - 6;",
+  "    s += '<text x=\"' + q[0].toFixed(1) + '\" y=\"' + qy.toFixed(1) + '\" text-anchor=\"' + anker + '\" font-size=\"10\" fill=\"#64748b\">' + esc(sc[i].tekst) + '</text>';",
+  "  }",
+  "  s += '<circle cx=\"' + cx + '\" cy=\"' + cy + '\" r=\"3\" fill=\"#2563eb\"/>';",
+  "  s += '</svg>';",
+  "  el.innerHTML = s;",
   "}",
   "function grafiekGewicht(reeks, doel){",
   "  if (!reeks || reeks.length < 2) return '';",
@@ -1375,11 +1439,14 @@ const CLIENT_JS = [
   "  fetch('/api/activiteit', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({id:id, actie:'notitie', notitie: t})}).then(function(){ laadRitten(); laadDash(); });",
   "}",
   "function syncNow(){",
+  "  var knop = document.querySelector('.topnav-sync');",
+  "  if (knop) knop.classList.add('draait');",
   "  toast('Synchroniseren\\u2026');",
   "  fetch('/api/sync', {method:'POST'}).then(function(r){ return r.json(); }).then(function(r){",
   "    toast(r.ok ? r.aantal + ' ritten gesynchroniseerd' : (r.melding || 'Sync mislukt'));",
+  "    if (knop) knop.classList.remove('draait');",
   "    laadRitten(); laadDash();",
-  "  });",
+  "  }).catch(function(){ if (knop) knop.classList.remove('draait'); });",
   "}",
   "function renderCoach(r, el){",
   "  if (!r.ok) { el.textContent = r.melding || 'Analyse mislukt'; return; }",
@@ -1726,6 +1793,14 @@ if (document.body.getAttribute('data-pagina') === 'voeding') {
 
 const UITLOGICOON = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>';
 
+// Pictogrammen voor de navigatie (v19): dashboard = grafiek, voeding = boterham + glas water,
+// beheer = tandwiel, Strava-sync = sync-pijlen.
+const SVG_OPEN = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">';
+const DASHICOON = SVG_OPEN + '<line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>';
+const VOEDINGICOON = SVG_OPEN + '<path d="M2.5 8.5a6 5 0 0 1 12 0"/><line x1="2" y1="8.5" x2="15" y2="8.5"/><path d="M2.5 11.5l2.5-1.5 2.5 1.5 2.5-1.5 2.5 1.5"/><line x1="2" y1="14.5" x2="15" y2="14.5"/><line x1="3.5" y1="17" x2="13.5" y2="17"/><path d="M17.5 3.5h5.2l-.9 15.5a1 1 0 0 1-1 .9h-1.4a1 1 0 0 1-1-.9z"/><line x1="18.1" y1="11" x2="22.1" y2="11"/></svg>';
+const BEHEERICOON = SVG_OPEN + '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
+const SYNCICOON = SVG_OPEN + '<polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10"/><path d="M20.49 15a9 9 0 0 1-14.85 3.36L1 14"/></svg>';
+
 function page(mode, niveau) {
   mode = mode || 'inzicht';
   const beheerRegels = [
@@ -1802,6 +1877,10 @@ function page(mode, niveau) {
   ];
 
   const hoofdRegels = [
+    '<div class="blok" style="border-top:4px solid #2563eb"><h3 style="background:#2563eb">Doelradar</h3><div class="inhoud">',
+    '<div class="radarwrap" id="radar"></div>',
+    '<div class="radarlegenda">Hoe dichter bij het <b>midden</b>, hoe beter je <b>op koers</b> zit. Een punt aan de rand betekent: nog (ver) van het doel.</div>',
+    '</div></div>',
     '<div class="hero" id="hero"></div>',
     '<div class="banner" id="banner"></div>',
     '<div class="trends" id="trends"></div>',
@@ -1817,7 +1896,6 @@ function page(mode, niveau) {
     '<div class="klein" style="margin-top:6px">Elke dag om 21:00 maakt de coach automatisch een daganalyse en stuurt die per mail naar de ingestelde adressen (beheer: Coach-e-mail). Het meest recente dagadvies staat hier.</div>',
     '<div id="coachtekst"></div>',
     '</div>',
-    '<button class="sync" style="width:100%;margin:2px 0 14px" onclick="syncNow()">Strava nu synchroniseren</button>',
     '<details><summary>Trainingsschema (<span id="aantalPlan">0</span>)</summary><div class="inhoud">',
     '<div id="plan"></div>',
     '<div class="form" style="margin-top:10px">',
@@ -1867,7 +1945,12 @@ function page(mode, niveau) {
     '</head><body data-pagina=\"' + mode + '\"' + (niveau === 'gast' ? ' class=\"gast\"' : '') + '>',
     '<header>',
     '<img src=\"/logo.jpg\" alt=\"Logo\">',
-    '<nav class="topnav"><a href="/"' + (mode === 'inzicht' ? ' class="aan"' : '') + '>Dashboard</a><a href="/voeding"' + (mode === 'voeding' ? ' class="aan"' : '') + '>Voeding</a>' + (niveau === 'gast' ? '' : '<a href="/coach"' + (mode === 'beheer' ? ' class="aan"' : '') + '>Beheer</a>') + '<a href="/logout" class="uit" title="Uitloggen" aria-label="Uitloggen">' + UITLOGICOON + '</a></nav>',
+    '<nav class="topnav">' +
+      '<a href="/"' + (mode === 'inzicht' ? ' class="aan"' : '') + ' title="Dashboard" aria-label="Dashboard">' + DASHICOON + '</a>' +
+      '<a href="/voeding"' + (mode === 'voeding' ? ' class="aan"' : '') + ' title="Voeding" aria-label="Voeding">' + VOEDINGICOON + '</a>' +
+      (niveau === 'gast' ? '' : '<a href="/coach"' + (mode === 'beheer' ? ' class="aan"' : '') + ' title="Beheer" aria-label="Beheer">' + BEHEERICOON + '</a>') +
+      (niveau === 'gast' ? '' : '<button type="button" class="sync topnav-sync" onclick="syncNow()" title="Strava nu synchroniseren" aria-label="Strava nu synchroniseren">' + SYNCICOON + '</button>') +
+      '<a href="/logout" class="uit" title="Uitloggen" aria-label="Uitloggen">' + UITLOGICOON + '</a></nav>',
     '</header>',
     '<main>',
     (mode === 'beheer' ? beheerRegels : (mode === 'voeding' ? voedingRegels : hoofdRegels)).join('\n'),
@@ -1927,3 +2010,4 @@ export default {
     }
   }
 };
+
