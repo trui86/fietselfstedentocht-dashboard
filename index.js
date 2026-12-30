@@ -1208,7 +1208,7 @@ const CSS = [
   '.odo .strip span{height:64px;min-width:44px;display:block;text-align:center;line-height:64px;font-size:40px;font-weight:800;color:#f8fafc;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}',
   '.odo .komma{height:64px;line-height:74px;font-size:30px;font-weight:800;color:#ea580c;font-family:ui-monospace,monospace}',
   '.odo .komma b{color:#64748b;font-weight:800}',
-  '.odo .eenheid{height:64px;line-height:74px;font-size:20px;font-weight:800;color:#64748b;font-family:ui-monospace,monospace}',
+  '.odo .eenheid{align-self:flex-end;padding-bottom:6px;line-height:1;font-size:20px;font-weight:800;color:#64748b;font-family:ui-monospace,monospace}',
   '.blokken{display:grid;grid-template-columns:1fr;gap:12px;margin-bottom:12px}',
   '@media(min-width:600px){.blokken{grid-template-columns:1fr 1fr}}',
   '.blok{background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:14px;box-shadow:0 1px 4px rgba(30,41,59,.06)}',
