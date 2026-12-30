@@ -1200,6 +1200,14 @@ const CSS = [
   '.trend .v{font-size:22px;font-weight:800;color:#1e293b;margin-top:2px}',
   '.d{font-size:12px;font-weight:600;margin-top:3px}',
   '.d.goed{color:#16a34a}.d.slecht{color:#dc2626}.d.neutraal{color:#64748b}',
+  '.tellers{display:grid;grid-template-columns:1fr;gap:12px;margin-bottom:12px}',
+  '@media(min-width:600px){.tellers{grid-template-columns:1fr 1fr}}',
+  '.odo{display:flex;align-items:flex-start;gap:5px;margin-top:8px;flex-wrap:wrap}',
+  '.odo .cijfer{height:64px;min-width:44px;overflow:hidden;background:#1e293b;border-radius:9px;box-shadow:inset 0 -3px 8px rgba(0,0,0,.45)}',
+  '.odo .strip{display:flex;flex-direction:column;transform:translateY(0);transition:transform 1.2s cubic-bezier(.25,.7,.2,1)}',
+  '.odo .strip span{height:64px;min-width:44px;display:block;text-align:center;line-height:64px;font-size:40px;font-weight:800;color:#f8fafc;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}',
+  '.odo .komma{height:64px;line-height:74px;font-size:30px;font-weight:800;color:#ea580c;font-family:ui-monospace,monospace}',
+  '.odo .komma b{color:#64748b;font-weight:800}',
   '.blokken{display:grid;grid-template-columns:1fr;gap:12px;margin-bottom:12px}',
   '@media(min-width:600px){.blokken{grid-template-columns:1fr 1fr}}',
   '.blok{background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:14px;box-shadow:0 1px 4px rgba(30,41,59,.06)}',
@@ -1290,18 +1298,48 @@ const CLIENT_JS = [
   "  if (d == null || isNaN(d)) { cls = 'neutraal'; pijl = '-'; }",
   "  return '<div class=\"trend\"><div class=\"p\">' + p + '</div><div class=\"v\">' + v + '</div><div class=\"d ' + cls + '\">' + pijl + '</div></div>';",
   "}",
+  "function trendPijl(d, goedBijStijging){",
+  "  if (d == null || isNaN(d)) return '';",
+  "  var cls = 'neutraal', pijl = '▲ ' + fmt(d) + ' km';",
+  "  if (d > 0.5) { cls = goedBijStijging ? 'goed' : 'slecht'; pijl = '▲ ' + fmt(d) + ' km'; }",
+  "  if (d < -0.5) { cls = goedBijStijging ? 'slecht' : 'goed'; pijl = '▼ ' + fmt(Math.abs(d)) + ' km'; }",
+  "  return '<div class=\"d ' + cls + '\">' + pijl + '</div>';",
+  "}",
   "function metric(v, l){ return '<div class=\"m\"><div class=\"v\">' + v + '</div><div class=\"l\">' + l + '</div></div>'; }",
+  "function odZet(el, v, dec, min){",
+  "  var s = String(Math.floor(v));",
+  "  while (s.length < min) s = '0' + s;",
+  "  var r = Math.round(v * 10), d0 = ((r % 10) + 10) % 10;",
+  "  var html = '';",
+  "  for (var i = 0; i < s.length; i++) {",
+  "    html += '<div class=\"cijfer\" data-c=\"' + s.charAt(i) + '\"><div class=\"strip\">';",
+  "    for (var j = 0; j < 10; j++) html += '<span>' + j + '</span>';",
+  "    html += '</div></div>';",
+  "  }",
+  "  if (dec) html += '<div class=\"komma\">,<b>' + d0 + '</b></div>';",
+  "  el.innerHTML = html;",
+  "}",
+  "function rollTeller(){",
+  "  var cs = document.querySelectorAll('.odo .cijfer');",
+  "  for (var i = 0; i < cs.length; i++) {",
+  "    var st = cs[i].querySelector('.strip');",
+  "    var c = parseInt(cs[i].getAttribute('data-c'), 10) || 0;",
+  "    st.style.transform = 'translateY(' + (-c * 64) + 'px)';",
+  "  }",
+  "}",
+  "function laadTeller(){",
+  "  fetch('/api/dashboard').then(function(r){ return r.json(); }).then(function(d){",
+  "    odZet($('odo_km'), d.totaal.km, true, 4);",
+  "    odZet($('odo_uur'), d.totaal.uur, true, 2);",
+  "    odZet($('odo_ritten'), d.totaal.aantal, false, 3);",
+  "    odZet($('odo_jaar'), d.jaar.km, true, 4);",
+  "    setTimeout(rollTeller, 120);",
+  "  });",
+  "}",
   "function laadDash(){",
   "  fetch('/api/dashboard').then(function(r){ return r.json(); }).then(function(d){",
-  "    $('hero').innerHTML =",
-  "      kpi(fmt(d.totaal.km) + ' km', 'totaal gereden') +",
-  "      kpi(fmt0(d.totaal.aantal), 'ritten') +",
-  "      kpi(fmt(d.totaal.uur) + ' u', 'fietstijd') +",
-  "      kpi(fmt(d.totaal.snelheid) + ' km/u', 'gem. snelheid');",
   "    $('trends').innerHTML =",
-  "      trend('deze week', fmt(d.week.km) + ' km', d.week.delta, true) +",
-  "      trend('deze maand', fmt(d.maand.km) + ' km', d.maand.delta, true) +",
-  "      trend('afgelopen jaar', fmt(d.jaar.km) + ' km', null, true);",
+  "      trend('deze maand', fmt(d.maand.km) + ' km', d.maand.delta, true);",
   "    var b = $('banner');",
   "    if (d.planweek_km > 0) {",
   "      var pct = Math.min(100, Math.round(d.week.km / d.planweek_km * 100));",
@@ -1323,7 +1361,7 @@ const CLIENT_JS = [
   "    var lp = Math.min(100, Math.round(langste / 235 * 100));",
   "    $('blokTraining').innerHTML =",
   "      '<div class=\"metrics\">' +",
-  "      metric(fmt(d.week.km) + ' km', 'deze week') +",
+  "      '<div class=\"m\"><div class=\"v\">' + fmt(d.week.km) + ' km</div><div class=\"l\">deze week</div>' + trendPijl(d.week.delta, true) + '</div>' +",
   "      metric(fmt(d.week.uur) + ' u', 'fietstijd week') + '</div>' +",
   "      '<div class=\"mini\"><div class=\"kop\">Komende trainingen</div>' + (k || '<span class=\"klein\">Geen gepland</span>') + '</div>' +",
   "      '<div class=\"mini\"><div class=\"kop\">Langste rit t.o.v. 235 km</div>' +",
@@ -1695,7 +1733,8 @@ const CLIENT_JS = [
   "function toast(t){ var el = $('toast'); el.textContent = t; el.style.display='block'; setTimeout(function(){ el.style.display='none'; }, 3000); }",
   "var Pagina = document.body.getAttribute('data-pagina') || 'inzicht';",
   "if (Pagina === 'beheer') { laadFtp(); laadCoachMail(); laadGarmin(); }",
-  "else {",
+  "else if (Pagina === 'teller') { laadTeller(); }",
+  "else if (Pagina !== 'voeding') {",
   "  var vandaag = new Date();",
   "  var d = vandaag.getFullYear() + '-' + ('0' + (vandaag.getMonth()+1)).slice(-2) + '-' + ('0' + vandaag.getDate()).slice(-2);",
   "  $('g_datum').value = d;",
@@ -1953,6 +1992,7 @@ const UITLOGICOON = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none"
 // beheer = tandwiel, Strava-sync = sync-pijlen.
 const SVG_OPEN = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">';
 const DASHICOON = SVG_OPEN + '<line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>';
+const TELLERICOON = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="0.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="7.5" width="18" height="9" rx="2"/><path d="M9 7.5v9M15 7.5v9"/><path d="M5.4 12h.9M11.4 12h.9M17.4 12h.9"/></svg>';
 const VOEDINGICOON = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="0.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><g stroke-width="1.25" transform="translate(4.8 4.8) scale(0.6)"><path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2"/><path d="M7 2v20"/><path d="M21 15V2a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3z"/><path d="M21 15v7"/></g></svg>';
 const BEHEERICOON = SVG_OPEN + '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
 const SYNCICOON = SVG_OPEN + '<polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10"/><path d="M20.49 15a9 9 0 0 1-14.85 3.36L1 14"/></svg>';
@@ -2032,11 +2072,19 @@ function page(mode, niveau) {
     '<div class="blok" style="border-top:4px solid #16a34a"><h3 style="background:#16a34a">Laatste 7 dagen</h3><div id="voedingsweek"></div></div>',
   ];
 
-  const hoofdRegels = [
+  const tellerRegels = [
+    '<div class="tellers">',
+    '<div class="blok oranje"><h3>Totaal gereden</h3><div class="odo" id="odo_km"></div></div>',
+    '<div class="blok oranje"><h3>Fietstijd</h3><div class="odo" id="odo_uur"></div></div>',
+    '<div class="blok oranje"><h3>Ritten</h3><div class="odo" id="odo_ritten"></div></div>',
+    '<div class="blok oranje"><h3>Afgelopen jaar</h3><div class="odo" id="odo_jaar"></div></div>',
+    '</div>',
+];
+
+const hoofdRegels = [
     '<div class="blok" style="border-top:4px solid #2563eb"><h3 style="background:#2563eb">Doelradar</h3><div class="inhoud">',
     '<div class="radarwrap" id="radar"></div>',
     '</div></div>',
-    '<div class="hero" id="hero"></div>',
     '<div class="banner" id="banner"></div>',
     '<div class="trends" id="trends"></div>',
     '<div class="blokken">',
@@ -2097,7 +2145,7 @@ function page(mode, niveau) {
     '<meta name="apple-mobile-web-app-capable" content="yes">',
     '<meta name="apple-mobile-web-app-status-bar-style" content="default">',
     '<meta name="apple-mobile-web-app-title" content="Fietstocht">',
-    '<title>Fietselfstedentocht 2027' + (mode === 'beheer' ? ' - Beheer' : (mode === 'voeding' ? ' - Voeding' : '')) + '</title>',
+    '<title>Fietselfstedentocht 2027' + (mode === 'beheer' ? ' - Beheer' : (mode === 'voeding' ? ' - Voeding' : (mode === 'teller' ? ' - Teller' : ''))) + '</title>',
     '<link rel="icon" href="/logo.jpg">',
     '<style>' + CSS + '</style>',
     '</head><body data-pagina=\"' + mode + '\"' + (niveau === 'gast' ? ' class=\"gast\"' : '') + '>',
@@ -2105,13 +2153,14 @@ function page(mode, niveau) {
     '<img src=\"/logo.jpg\" alt=\"Logo\">',
     '<nav class="topnav">' +
       '<a href="/"' + (mode === 'inzicht' ? ' class="aan"' : '') + ' title="Dashboard" aria-label="Dashboard">' + DASHICOON + '</a>' +
+      '<a href="/teller"' + (mode === 'teller' ? ' class="aan"' : '') + ' title="Teller" aria-label="Teller">' + TELLERICOON + '</a>' +
       '<a href="/voeding"' + (mode === 'voeding' ? ' class="aan"' : '') + ' title="Voeding" aria-label="Voeding">' + VOEDINGICOON + '</a>' +
       (niveau === 'gast' ? '' : '<a href="/coach"' + (mode === 'beheer' ? ' class="aan"' : '') + ' title="Beheer" aria-label="Beheer">' + BEHEERICOON + '</a>') +
       (niveau === 'gast' ? '' : '<button type="button" class="sync topnav-sync" onclick="syncNow()" title="Strava nu synchroniseren" aria-label="Strava nu synchroniseren">' + SYNCICOON + '</button>') +
       '<a href="/logout" class="uit" title="Uitloggen" aria-label="Uitloggen">' + UITLOGICOON + '</a></nav>',
     '</header>',
     '<main>',
-    (mode === 'beheer' ? beheerRegels : (mode === 'voeding' ? voedingRegels : hoofdRegels)).join('\n'),
+    (mode === 'beheer' ? beheerRegels : (mode === 'voeding' ? voedingRegels : (mode === 'teller' ? tellerRegels : hoofdRegels))).join('\n'),
     '</main>',
     '<div class="toast" id="toast"></div>',
     '<script>',
@@ -2142,6 +2191,7 @@ export default {
       return page('beheer');
     }
     if (url.pathname === '/voeding') return page('voeding', niveau);
+    if (url.pathname === '/teller') return page('teller', niveau);
     if (url.pathname === '/beheer') return Response.redirect(url.origin + '/coach', 302);
     return page('inzicht', niveau);
   },
