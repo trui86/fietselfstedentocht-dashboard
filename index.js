@@ -486,6 +486,7 @@ async function handleApi(request, env, url, niveau) {
     const sl = await db.prepare('SELECT AVG(uren) gem, MAX(bedtijd) laatst FROM (SELECT uren, bedtijd FROM slaap ORDER BY datum DESC LIMIT 7)').first();
     let ftpRow = null;
     try { ftpRow = await db.prepare("SELECT waarde FROM instellingen WHERE key = 'ftp'").first(); } catch (e) { ftpRow = null; }
+    const gbereik = await getGrafiek(db);
     const komende = await db.prepare(
       'SELECT datum, omschrijving, type, geplande_km, geplande_uur FROM plan WHERE datum > date(\'now\') ORDER BY datum LIMIT 3'
     ).all();
@@ -521,6 +522,7 @@ async function handleApi(request, env, url, niveau) {
       },
       slaap: {gem7: sl ? sl.gem : null, laatst: sl ? sl.laatst : null},
       ftp: ftpRow ? Number(ftpRow.waarde) : 200,
+      grafiek: {gewicht: {min: gbereik.gewicht_onder, max: gbereik.gewicht_boven}, snelheid: {min: gbereik.snelheid_onder, max: gbereik.snelheid_boven}},
       komende: komende.results
     });
   }
@@ -723,6 +725,25 @@ async function handleApi(request, env, url, niveau) {
       return json({ok: true, ftp: ftp});
     }
     return json({ok: true, ftp: await getFtp(env)});
+  }
+
+  // Grafiekbereiken per diagram (instelbaar op de beheerpagina)
+  if (path === '/api/grafiek') {
+    if (request.method === 'POST') {
+      const b = await request.json();
+      for (const v of ['gewicht_boven', 'gewicht_onder', 'snelheid_boven', 'snelheid_onder']) {
+        const n = Number(b[v]);
+        if (b[v] != null && b[v] !== '' && isFinite(n)) {
+          await db.prepare(
+            "INSERT INTO instellingen (key, waarde) VALUES ('grafiek_" + v + "', ?) ON CONFLICT(key) DO UPDATE SET waarde = excluded.waarde"
+          ).bind(String(n)).run();
+        } else {
+          await db.prepare("DELETE FROM instellingen WHERE key = 'grafiek_" + v + "'").run();
+        }
+      }
+      return json({ok: true});
+    }
+    return json(Object.assign({ok: true}, await getGrafiek(db)));
   }
 
   // Workoutbestand (.erg / .mrc / .zwo) voor een geplande training
@@ -1053,6 +1074,18 @@ async function stuurCoachMail(env, advies) {
   return {verstuurd: res.ok, status: res.status};
 }
 
+async function getGrafiek(db) {
+  const g = {gewicht_boven: 100, gewicht_onder: 88, snelheid_boven: null, snelheid_onder: null};
+  try {
+    const rows = await db.prepare("SELECT key, waarde FROM instellingen WHERE key LIKE 'grafiek_%'").all();
+    for (const r of rows.results) {
+      const n = Number(r.waarde);
+      if (isFinite(n)) g[r.key.slice(8)] = n;
+    }
+  } catch (e) {}
+  return g;
+}
+
 async function getFtp(env) {
   let row = null;
   try { row = await env.DB.prepare("SELECT waarde FROM instellingen WHERE key = 'ftp'").first(); } catch (e) { row = null; }
@@ -1373,7 +1406,7 @@ const CLIENT_JS = [
   "      metric(fmt(d.conditie.snelheid) + ' km/u', 'gem. snelheid (30 d)') +",
   "      metric(d.conditie.watt ? fmt0(d.conditie.watt) + ' W' : '-', 'gem. vermogen (30 d)') + '</div>' +",
   "      '<div class=\"mini\"><div class=\"kop\">Eigen records</div>Langste rit: ' + fmt(langste) + ' km<br>Doel: 235 km aan 28 km/u</div>' +",
-  "      grafiekSnelheid(d.conditie.reeks || []);",
+  "      grafiekSnelheid(d.conditie.reeks || [], (d.grafiek && d.grafiek.snelheid) || null);",
   "    var g = d.gewicht;",
   "    if (!g) {",
   "      /* gewicht verborgen voor de gastcode */",
@@ -1387,7 +1420,7 @@ const CLIENT_JS = [
   "        (g.demo ? metric(fmt(g.doel) + ' kg', 'doel gewicht') : metric(fmt(88 + (g.nu - 90)) + ' kg', 'doel gewicht 88-90')) + '</div>' +",
   "        '<div class=\"d ' + c7 + '\">\\u25b6 ' + d7 + ' kg in 7 dagen</div>' +",
   "        '<div class=\"d ' + c30 + '\">\\u25b6 ' + d30 + ' kg in 30 dagen</div>' +",
-  "        grafiekGewicht(g.reeks, g.demo ? g.doel : 89);",
+  "        grafiekGewicht(g.reeks, g.demo ? g.doel : 89, (d.grafiek && d.grafiek.gewicht) || null);",
   "    } else {",
   "      $('blokGewicht').innerHTML = '<div class=\"klein\">Nog geen metingen. Vul dagelijks je gewicht in onder Gewicht historie.</div>';",
   "    }",
@@ -1465,14 +1498,13 @@ const CLIENT_JS = [
   "  s += '</svg>';",
   "  el.innerHTML = s;",
   "}",
-  "function grafiekGewicht(reeks, doel){",
+  "function grafiekGewicht(reeks, doel, bereik){",
   "  if (!reeks || reeks.length < 2) return '';",
   "  var dagMs = function(d){ return Date.parse(d + 'T00:00:00Z'); };",
   "  var x0 = dagMs(reeks[0].datum), x1 = Date.parse('2027-05-17T00:00:00Z');",
   "  var huidig = reeks[reeks.length - 1].gewicht_kg;",
   "  var doelw = doel || 89; var min = doelw - 1, max = huidig, i;",
-  "  for (i = 0; i < reeks.length; i++) { var v = reeks[i].gewicht_kg; if (v < min) min = v; if (v > max) max = v; }",
-  "  var marge = (max - min) * 0.15 || 1; min -= marge; max += marge;",
+  "  if (bereik && bereik.min != null && bereik.max != null && bereik.max > bereik.min) { min = bereik.min; max = bereik.max; for (i = 0; i < reeks.length; i++) { var v = reeks[i].gewicht_kg; if (v < min) min = v; if (v > max) max = v; } } else { for (i = 0; i < reeks.length; i++) { var v = reeks[i].gewicht_kg; if (v < min) min = v; if (v > max) max = v; } var marge = (max - min) * 0.15 || 1; min -= marge; max += marge; }",
   "  var W = 300, H = 100;",
   "  var X = function(x){ return 4 + (W - 8) * (x - x0) / (x1 - x0); };",
   "  var Y = function(v){ return 6 + (H - 12) * (1 - (v - min) / (max - min)); };",
@@ -1486,12 +1518,11 @@ const CLIENT_JS = [
   "    '<div class=\"xlabels\"><span>' + esc(reeks[0].datum.slice(5)) + '</span><span>17-05</span></div>' +",
   "    '<div class=\"legende\"><span style=\"color:#a78bfa\">- -</span> ideaaltraject naar ' + fmt(doelw) + ' kg op 17 mei 2027</div></div>';",
   "}",
-  "function grafiekSnelheid(reeks){",
+  "function grafiekSnelheid(reeks, bereik){",
   "  if (!reeks || reeks.length < 2) return '';",
   "  var min = Infinity, max = -Infinity, i;",
   "  for (i = 0; i < reeks.length; i++) { var v = reeks[i].snelheid_km_u; if (v < min) min = v; if (v > max) max = v; }",
-  "  min = Math.min(min, 28); max = Math.max(max, 28);",
-  "  var marge = (max - min) * 0.15 || 2; min -= marge; max += marge;",
+  "  if (bereik && bereik.min != null && bereik.max != null && bereik.max > bereik.min) { min = bereik.min; max = bereik.max; for (i = 0; i < reeks.length; i++) { var v2 = reeks[i].snelheid_km_u; if (v2 < min) min = v2; if (v2 > max) max = v2; } } else { min = Math.min(min, 28); max = Math.max(max, 28); var marge = (max - min) * 0.15 || 2; min -= marge; max += marge; }",
   "  var W = 300, H = 100, n = reeks.length;",
   "  var X = function(i){ return 4 + (W - 8) * i / (n - 1); };",
   "  var Y = function(v){ return 6 + (H - 12) * (1 - (v - min) / (max - min)); };",
@@ -1683,6 +1714,21 @@ const CLIENT_JS = [
   "    laadCoachMail();",
   "  });",
   "}",
+    "function bereikOpslaan(){",
+  "  fetch('/api/grafiek', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({gewicht_boven: $('gb_gw_boven').value, gewicht_onder: $('gb_gw_onder').value, snelheid_boven: $('gb_sn_boven').value, snelheid_onder: $('gb_sn_onder').value})}).then(function(r){ return r.json(); }).then(function(r){",
+  "    toast(r.ok ? 'Grafiekbereiken opgeslagen' : 'Opslaan mislukt');",
+  "    laadBereik();",
+  "  });",
+  "}",
+  "function laadBereik(){",
+  "  fetch('/api/grafiek').then(function(r){ return r.json(); }).then(function(r){",
+  "    if ($('gb_gw_boven')) $('gb_gw_boven').value = r.gewicht_boven != null ? r.gewicht_boven : '';",
+  "    if ($('gb_gw_onder')) $('gb_gw_onder').value = r.gewicht_onder != null ? r.gewicht_onder : '';",
+  "    if ($('gb_sn_boven')) $('gb_sn_boven').value = r.snelheid_boven != null ? r.snelheid_boven : '';",
+  "    if ($('gb_sn_onder')) $('gb_sn_onder').value = r.snelheid_onder != null ? r.snelheid_onder : '';",
+  "    if ($('gb_status')) $('gb_status').textContent = 'Gewicht: ' + ((r.gewicht_boven != null && r.gewicht_onder != null) ? r.gewicht_onder + ' t/m ' + r.gewicht_boven + ' kg' : 'automatisch') + ' \u00b7 Snelheid: ' + ((r.snelheid_boven != null && r.snelheid_onder != null) ? r.snelheid_onder + ' t/m ' + r.snelheid_boven + ' km/u' : 'automatisch');",
+  "  });",
+  "}",
   "function ftpOpslaan(){",
   "  fetch('/api/ftp', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ftp: $('ftp_waarde').value})}).then(function(r){ return r.json(); }).then(function(r){",
   "    toast(r.ok ? 'FTP opgeslagen' : 'Opslaan mislukt');",
@@ -1734,7 +1780,7 @@ const CLIENT_JS = [
   "}",
   "function toast(t){ var el = $('toast'); el.textContent = t; el.style.display='block'; setTimeout(function(){ el.style.display='none'; }, 3000); }",
   "var Pagina = document.body.getAttribute('data-pagina') || 'inzicht';",
-  "if (Pagina === 'beheer') { laadFtp(); laadCoachMail(); laadGarmin(); }",
+  "if (Pagina === 'beheer') { laadFtp(); laadCoachMail(); laadGarmin(); laadBereik(); }",
   "else if (Pagina === 'teller') { laadTeller(); }",
   "else if (Pagina !== 'voeding') {",
   "  var vandaag = new Date();",
@@ -2017,6 +2063,23 @@ function page(mode, niveau) {
     '<button onclick="ftpOpslaan()">Opslaan</button>',
     '</div>',
     '<div class="klein" id="ftp_status" style="margin-top:6px"></div>',
+    '</div></details>',
+    '<details><summary>Grafiekbereiken</summary><div class="inhoud">',
+    '<div class="klein" style="margin-bottom:8px">Stel per diagram het asbereik in: van (boven) t/m (onder). Gewicht in kg, snelheid in km/u. Leeg = automatisch bereik.</div>',
+    '<div class="form">',
+    '<span class="klein" style="min-width:70px">Gewicht</span>',
+    '<input type="number" step="0.1" id="gb_gw_boven" placeholder="van (100)" style="width:110px">',
+    '<input type="number" step="0.1" id="gb_gw_onder" placeholder="t/m (88)" style="width:110px">',
+    '</div>',
+    '<div class="form" style="margin-top:6px">',
+    '<span class="klein" style="min-width:70px">Snelheid</span>',
+    '<input type="number" step="0.1" id="gb_sn_boven" placeholder="van (leeg = auto)" style="width:110px">',
+    '<input type="number" step="0.1" id="gb_sn_onder" placeholder="t/m (leeg = auto)" style="width:110px">',
+    '</div>',
+    '<div class="form" style="margin-top:6px">',
+    '<button onclick="bereikOpslaan()">Opslaan</button>',
+    '</div>',
+    '<div class="klein" id="gb_status" style="margin-top:6px"></div>',
     '</div></details>',
     '<details><summary>Coach-e-mail</summary><div class="inhoud">',
     '<div class="klein" style="margin-bottom:8px">Komma-gescheiden lijst van adressen die elke dag om 21:00 de coachanalyse ontvangen.</div>',
