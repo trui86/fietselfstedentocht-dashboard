@@ -523,6 +523,7 @@ async function handleApi(request, env, url, niveau) {
       slaap: {gem7: sl ? sl.gem : null, laatst: sl ? sl.laatst : null},
       ftp: ftpRow ? Number(ftpRow.waarde) : 200,
       grafiek: {gewicht: {min: gbereik.gewicht_onder, max: gbereik.gewicht_boven}, snelheid: {min: gbereik.snelheid_onder, max: gbereik.snelheid_boven}},
+      radar: await getRadarInstellingen(db),
       komende: komende.results
     });
   }
@@ -744,6 +745,28 @@ async function handleApi(request, env, url, niveau) {
       return json({ok: true});
     }
     return json(Object.assign({ok: true}, await getGrafiek(db)));
+  }
+
+  // Radarschalen per onderdeel (doelradar, beheerpagina)
+  if (path === '/api/radar') {
+    if (request.method === 'POST') {
+      const b = await request.json();
+      for (const onderdeel of ['training', 'ftp', 'langste', 'gewicht', 'slaap']) {
+        for (const kant of ['van', 'doel']) {
+          const k = 'radar_' + onderdeel + '_' + kant, val = b[k];
+          const n = Number(val);
+          if (val != null && val !== '' && isFinite(n)) {
+            await db.prepare(
+              "INSERT INTO instellingen (key, waarde) VALUES ('" + k + "', ?) ON CONFLICT(key) DO UPDATE SET waarde = excluded.waarde"
+            ).bind(String(n)).run();
+          } else {
+            await db.prepare("DELETE FROM instellingen WHERE key = '" + k + "'").run();
+          }
+        }
+      }
+      return json({ok: true});
+    }
+    return json(Object.assign({ok: true}, await getRadarInstellingen(db)));
   }
 
   // Workoutbestand (.erg / .mrc / .zwo) voor een geplande training
@@ -1072,6 +1095,22 @@ async function stuurCoachMail(env, advies) {
     })
   });
   return {verstuurd: res.ok, status: res.status};
+}
+
+async function getRadarInstellingen(db) {
+  const def = {
+    training: {van: null, doel: null}, ftp: {van: 0, doel: 260},
+    langste: {van: null, doel: null}, gewicht: {van: 100, doel: 88}, slaap: {van: 0, doel: 7.5}
+  };
+  try {
+    const rows = await db.prepare("SELECT key, waarde FROM instellingen WHERE key LIKE 'radar_%'").all();
+    for (const r of rows.results) {
+      const d = r.key.slice(6).split('_');
+      const n = Number(r.waarde);
+      if (isFinite(n) && def[d[0]]) def[d[0]][d[1]] = n;
+    }
+  } catch (e) {}
+  return def;
 }
 
 async function getGrafiek(db) {
@@ -1441,17 +1480,20 @@ const CLIENT_JS = [
   "  var weeks = Math.max(0, (nu - start) / (7 * 24 * 3600 * 1000));",
   "  var verwachtLang = Math.max(30, 235 * Math.min(weeks, 20) / 20);",
   "  var langste = d.conditie.langste || 0;",
+  "  var rb = d.radar || {}, sc = function(o, van, doel){ var x = rb[o] || {}; return {van: x.van != null ? x.van : van, doel: x.doel != null ? x.doel : doel}; };",
+  "  var pct = function(w, s){ return (s.doel == null || s.van == null || s.doel == s.van) ? null : clampPct((w - s.van) / (s.doel - s.van) * 100); };",
+  "  var st = sc('training', 0, d.planweek_km), sf = sc('ftp', 0, 260), slr = sc('langste', 0, verwachtLang), sg = sc('gewicht', 100, 88), ss = sc('slaap', 0, 7.5);",
   "  var scores = [",
-  "    { naam: 'Training', score: d.planweek_km > 0 ? clampPct(d.week.km / d.planweek_km * 100) : null,",
-  "      tekst: d.planweek_km > 0 ? fmt(d.week.km) + ' / ' + fmt(d.planweek_km) + ' km' : 'geen schema' },",
-  "    { naam: 'FTP', score: d.ftp ? clampPct(d.ftp / 260 * 100) : null,",
-  "      tekst: d.ftp ? fmt0(d.ftp) + ' / 260 W' : 'geen FTP' },",
-  "    { naam: 'Lange rit', score: langste > 0 ? clampPct(langste / verwachtLang * 100) : null,",
-  "      tekst: langste > 0 ? fmt(langste) + ' / ' + fmt(Math.round(verwachtLang)) + ' km' : 'geen ritten' },",
-  "    { naam: 'Gewicht', score: (d.gewicht && d.gewicht.nu != null) ? clampPct((97 - d.gewicht.nu) / (97 - 89) * 100) : null,",
-  "      tekst: (d.gewicht && d.gewicht.nu != null) ? fmt(d.gewicht.nu) + ' / 89 kg' : 'geen metingen' },",
-  "    { naam: 'Slaap', score: d.slaap.gem7 != null ? clampPct(d.slaap.gem7 / 7.5 * 100) : null,",
-  "      tekst: d.slaap.gem7 != null ? fmt(Math.round(d.slaap.gem7 * 10) / 10) + ' / 7,5 u' : 'geen metingen' }",
+  "    { naam: 'Training', score: d.planweek_km > 0 ? pct(d.week.km, st) : null,",
+  "      tekst: d.planweek_km > 0 ? fmt(d.week.km) + ' / ' + fmt(st.doel) + ' km' : 'geen schema' },",
+  "    { naam: 'FTP', score: d.ftp ? pct(d.ftp, sf) : null,",
+  "      tekst: d.ftp ? fmt0(d.ftp) + ' / ' + fmt0(sf.doel) + ' W' : 'geen FTP' },",
+  "    { naam: 'Lange rit', score: langste > 0 ? pct(langste, slr) : null,",
+  "      tekst: langste > 0 ? fmt(langste) + ' / ' + fmt(Math.round(slr.doel)) + ' km' : 'geen ritten' },",
+  "    { naam: 'Gewicht', score: (d.gewicht && d.gewicht.nu != null) ? pct(d.gewicht.nu, sg) : null,",
+  "      tekst: (d.gewicht && d.gewicht.nu != null) ? fmt(d.gewicht.nu) + ' / ' + fmt(sg.doel) + ' kg' : 'geen metingen' },",
+  "    { naam: 'Slaap', score: d.slaap.gem7 != null ? pct(d.slaap.gem7, ss) : null,",
+  "      tekst: d.slaap.gem7 != null ? fmt(Math.round(d.slaap.gem7 * 10) / 10) + ' / ' + fmt(Math.round(ss.doel * 10) / 10) + ' u' : 'geen metingen' }",
   "  ];",
   "  for (var i = 0; i < scores.length; i++) { scores[i].waarde = scores[i].score == null ? null : 100 - scores[i].score; }",
   "  return scores;",
@@ -1714,8 +1756,10 @@ const CLIENT_JS = [
   "  });",
   "}",
     "function bereikOpslaan(){",
+  "  var radarBody = {radar_training_van: $('rd_tr_van').value, radar_training_doel: $('rd_tr_doel').value, radar_ftp_van: $('rd_ftp_van').value, radar_ftp_doel: $('rd_ftp_doel').value, radar_langste_van: $('rd_lr_van').value, radar_langste_doel: $('rd_lr_doel').value, radar_gewicht_van: $('rd_gw_van').value, radar_gewicht_doel: $('rd_gw_doel').value, radar_slaap_van: $('rd_sl_van').value, radar_slaap_doel: $('rd_sl_doel').value};",
+  "  fetch('/api/radar', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(radarBody)}).then(function(r){ return r.json(); });",
   "  fetch('/api/grafiek', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({gewicht_boven: $('gb_gw_boven').value, gewicht_onder: $('gb_gw_onder').value, snelheid_boven: '', snelheid_onder: ''})}).then(function(r){ return r.json(); }).then(function(r){",
-  "    toast(r.ok ? 'Grafiekbereiken opgeslagen' : 'Opslaan mislukt');",
+  "    toast(r.ok ? 'Diagraminstellingen opgeslagen' : 'Opslaan mislukt');",
   "    laadBereik();",
   "  });",
   "}",
@@ -1724,6 +1768,14 @@ const CLIENT_JS = [
   "    if ($('gb_gw_boven')) $('gb_gw_boven').value = r.gewicht_boven != null ? r.gewicht_boven : '';",
   "    if ($('gb_gw_onder')) $('gb_gw_onder').value = r.gewicht_onder != null ? r.gewicht_onder : '';",
   "    if ($('gb_status')) $('gb_status').textContent = 'Gewicht: ' + ((r.gewicht_boven != null && r.gewicht_onder != null) ? r.gewicht_onder + ' t/m ' + r.gewicht_boven + ' kg' : 'automatisch');",
+  "    fetch('/api/radar').then(function(r2){ return r2.json(); }).then(function(r2){",
+  "      var zet = function(id, v){ var el = $(id); if (el) el.value = (v != null) ? v : ''; };",
+  "      zet('rd_tr_van', r2.training ? r2.training.van : null); zet('rd_tr_doel', r2.training ? r2.training.doel : null);",
+  "      zet('rd_ftp_van', r2.ftp ? r2.ftp.van : null); zet('rd_ftp_doel', r2.ftp ? r2.ftp.doel : null);",
+  "      zet('rd_lr_van', r2.langste ? r2.langste.van : null); zet('rd_lr_doel', r2.langste ? r2.langste.doel : null);",
+  "      zet('rd_gw_van', r2.gewicht ? r2.gewicht.van : null); zet('rd_gw_doel', r2.gewicht ? r2.gewicht.doel : null);",
+  "      zet('rd_sl_van', r2.slaap ? r2.slaap.van : null); zet('rd_sl_doel', r2.slaap ? r2.slaap.doel : null);",
+  "    });",
   "  });",
   "}",
   "function ftpOpslaan(){",
@@ -2061,12 +2113,38 @@ function page(mode, niveau) {
     '</div>',
     '<div class="klein" id="ftp_status" style="margin-top:6px"></div>',
     '</div></details>',
-    '<details><summary>Grafiekbereiken</summary><div class="inhoud">',
-    '<div class="klein" style="margin-bottom:8px">Stel het asbereik van de gewichtgrafiek in: van (boven) t/m (onder), in kg. Leeg = automatisch bereik.</div>',
+    '<details><summary>Diagraminstellingen</summary><div class="inhoud">',
+    '<div class="klein" style="margin-bottom:8px">Gewichtgrafiek: asbereik van (boven) t/m (onder), in kg. Doelradar: per onderdeel van (buitenrand) naar doel (midden). Leeg = automatisch.</div>',
     '<div class="form">',
     '<span class="klein" style="min-width:70px">Gewicht</span>',
     '<input type="number" step="0.1" id="gb_gw_boven" placeholder="van (100)" style="width:110px">',
     '<input type="number" step="0.1" id="gb_gw_onder" placeholder="t/m (88)" style="width:110px">',
+    '</div>',
+    '<div class="klein" style="margin:10px 0 6px">Doelradar: van (buitenrand) naar doel (midden). Training en Lange rit leeg = automatisch (geplande weekkm resp. verwachte tussenstand).</div>',
+    '<div class="form">',
+    '<span class="klein" style="min-width:70px">Training</span>',
+    '<input type="number" step="0.1" id="rd_tr_van" placeholder="van (leeg = 0)" style="width:110px">',
+    '<input type="number" step="0.1" id="rd_tr_doel" placeholder="doel (leeg = auto)" style="width:110px">',
+    '</div>',
+    '<div class="form" style="margin-top:6px">',
+    '<span class="klein" style="min-width:70px">FTP</span>',
+    '<input type="number" step="0.1" id="rd_ftp_van" placeholder="van (0)" style="width:110px">',
+    '<input type="number" step="0.1" id="rd_ftp_doel" placeholder="doel (260)" style="width:110px">',
+    '</div>',
+    '<div class="form" style="margin-top:6px">',
+    '<span class="klein" style="min-width:70px">Lange rit</span>',
+    '<input type="number" step="0.1" id="rd_lr_van" placeholder="van (leeg = 0)" style="width:110px">',
+    '<input type="number" step="0.1" id="rd_lr_doel" placeholder="doel (leeg = auto)" style="width:110px">',
+    '</div>',
+    '<div class="form" style="margin-top:6px">',
+    '<span class="klein" style="min-width:70px">Gewicht</span>',
+    '<input type="number" step="0.1" id="rd_gw_van" placeholder="van (100)" style="width:110px">',
+    '<input type="number" step="0.1" id="rd_gw_doel" placeholder="doel (88)" style="width:110px">',
+    '</div>',
+    '<div class="form" style="margin-top:6px">',
+    '<span class="klein" style="min-width:70px">Slaap</span>',
+    '<input type="number" step="0.1" id="rd_sl_van" placeholder="van (0)" style="width:110px">',
+    '<input type="number" step="0.1" id="rd_sl_doel" placeholder="doel (7,5)" style="width:110px">',
     '</div>',
     '<div class="form" style="margin-top:6px">',
     '<button onclick="bereikOpslaan()">Opslaan</button>',
