@@ -155,16 +155,23 @@ async function fetchAllActivities(token, sinceEpoch) {
 
 async function syncStrava(env) {
   const db = env.DB;
-  const token = await getAccessToken(env, db);
+  let token = null;
+  try { token = await getAccessToken(env, db); }
+  catch (e) { return {ok: false, melding: 'Strava-token vernieuwen mislukt: ' + (e && e.message ? e.message : String(e))}; }
   if (!token) return {ok: false, melding: 'Nog geen Strava-verbinding. Open /auth om te koppelen.'};
   // Sync vanaf 1 januari 2026; zet dit aan naar eigen voorkeur.
   const sinceEpoch = Date.UTC(2026, 0, 1) / 1000;
-  const acts = (await fetchAllActivities(token, sinceEpoch))
-    .filter(a => a.sport_type === 'Ride' || a.sport_type === 'VirtualRide' || a.type === 'Ride' || a.type === 'VirtualRide');
+  let acts = [];
+  try {
+    acts = (await fetchAllActivities(token, sinceEpoch))
+      .filter(a => a.sport_type === 'Ride' || a.sport_type === 'VirtualRide' || a.type === 'Ride' || a.type === 'VirtualRide');
+  } catch (e) { return {ok: false, melding: 'Strava-activiteiten ophalen mislukt: ' + (e && e.message ? e.message : String(e))}; }
+  const fouten = [];
   for (const a of acts) {
     const duur = (a.moving_time || 0) / 3600;
     const afstand = (a.distance || 0) / 1000;
-    await db.prepare(
+    try {
+      await db.prepare(
       'INSERT INTO activities (id, datum_lokaal, naam, sporttype, afstand_km, fietstijd_uur, ' +
       'gem_watt, gem_hartslag, hoogtemeters, snelheid_km_u, woonwerk, updated_at) ' +
       'VALUES (?,?,?,?,?,?,?,?,?,?,0,datetime(\'now\')) ' +
@@ -181,8 +188,11 @@ async function syncStrava(env) {
       a.total_elevation_gain ?? null,
       duur > 0 ? afstand / duur : null
     ).run();
+    } catch (e) {
+      fouten.push((a.start_date_local ? a.start_date_local.slice(0,10) : String(a.id)) + ' ' + (a.name || '') + ': ' + (e && e.message ? e.message : String(e)));
+    }
   }
-  return {ok: true, aantal: acts.length};
+  return {ok: true, aantal: acts.length, fouten};
 }
 
 
@@ -789,7 +799,9 @@ async function handleApi(request, env, url, niveau) {
   // Handmatige synchronisatie + status
   if (path === '/api/sync') {
     if (request.method === 'POST') {
-      const r = await syncStrava(env);
+      let r;
+      try { r = await syncStrava(env); }
+      catch (e) { return json({ok: false, melding: 'Sync mislukt: ' + (e && e.message ? e.message : String(e))}, 500); }
       return json(r);
     }
     const row = await db.prepare('SELECT COUNT(*) n FROM activities').first();
@@ -1711,7 +1723,7 @@ const CLIENT_JS = [
   "  if (knop) knop.classList.add('draait');",
   "  toast('Synchroniseren\\u2026');",
   "  fetch('/api/sync', {method:'POST'}).then(function(r){ return r.json(); }).then(function(r){",
-  "    toast(r.ok ? r.aantal + ' ritten gesynchroniseerd' : (r.melding || 'Sync mislukt'));",
+  "    toast(r.ok ? r.aantal + ' ritten gesynchroniseerd' + (r.fouten && r.fouten.length ? ' — fouten: ' + r.fouten[0] : '') : (r.melding || 'Sync mislukt'));",
   "    if (knop) knop.classList.remove('draait');",
   "    laadRitten(); laadDash();",
   "  }).catch(function(){ if (knop) knop.classList.remove('draait'); });",
