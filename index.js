@@ -1,4 +1,3 @@
-// Dashboard met cijfers, trends, categorieblokken (training, conditie,
 // gewicht, slaap), AI-coach, Strava-sync en opgevouwen detaillijsten.
 
 // ---------- Database-schema (wordt automatisch aangemaakt/controleerd) ----------
@@ -18,7 +17,7 @@ async function ensureSchema(env) {
     'CREATE TABLE IF NOT EXISTS strava_tokens (athlete_id INTEGER PRIMARY KEY, access_token TEXT, refresh_token TEXT, expires_at INTEGER)',
     'CREATE TABLE IF NOT EXISTS garmin_tokens (email TEXT PRIMARY KEY, di_token TEXT, di_refresh_token TEXT, di_client_id TEXT, updated_at TEXT)',
     'CREATE TABLE IF NOT EXISTS logo (id INTEGER PRIMARY KEY, mime TEXT, data TEXT)',
-    'CREATE TABLE IF NOT EXISTS coach_advies (datum TEXT PRIMARY KEY, samenvatting TEXT, blokken TEXT, slot TEXT, created_at TEXT)',
+    'CREATE TABLE IF NOT EXISTS coach_advies (datum TEXT PRIMARY KEY, samenvatting TEXT, blokken TEXT, slot TEXT, quote TEXT, created_at TEXT)',
     'CREATE TABLE IF NOT EXISTS instellingen (key TEXT PRIMARY KEY, waarde TEXT)'
 ,
     'CREATE TABLE IF NOT EXISTS voeding (id INTEGER PRIMARY KEY AUTOINCREMENT, datum TEXT, tijdstip TEXT, ' +
@@ -29,6 +28,7 @@ async function ensureSchema(env) {
   ];
   try {
     await env.DB.batch(stmts.map(function(q) { return env.DB.prepare(q); }));
+    try { await env.DB.prepare('ALTER TABLE coach_advies ADD COLUMN quote TEXT').run(); } catch (e2) { /* kolom bestaat al */ }
     SCHEMA_KLAAR = true;
   } catch (e) { /* volgende request probeert opnieuw */ }
 }
@@ -692,15 +692,17 @@ async function handleApi(request, env, url, niveau) {
     const advies = await draaiCoach(env);
     if (advies.ok === false || !advies.blokken) return json(advies);
     await slaCoachAdviesOp(env, advies);
-    return json({ok: true, samenvatting: advies.samenvatting, blokken: advies.blokken, slot: advies.slot});
+    return json({ok: true, samenvatting: advies.samenvatting, blokken: advies.blokken, slot: advies.slot, quote: advies.quote || null});
   }
   if (path === '/api/coachadvies') {
     if (gast) return json({ok: false, melding: 'Coachanalyse niet beschikbaar met deze code.'}, 403);
-    const row = await db.prepare('SELECT datum, samenvatting, blokken, slot FROM coach_advies ORDER BY datum DESC LIMIT 1').first();
+    const row = await db.prepare('SELECT datum, samenvatting, blokken, slot, quote FROM coach_advies ORDER BY datum DESC LIMIT 1').first();
     if (!row) return json({ok: true, leeg: true});
     let blokken = [];
     try { blokken = JSON.parse(row.blokken || '[]'); } catch (e) { blokken = []; }
-    return json({ok: true, datum: row.datum, samenvatting: row.samenvatting, blokken: blokken, slot: row.slot});
+    let quote = null;
+    try { quote = row.quote ? JSON.parse(row.quote) : null; } catch (e) { quote = null; }
+    return json({ok: true, datum: row.datum, samenvatting: row.samenvatting, blokken: blokken, slot: row.slot, quote: quote});
   }
   if (path === '/api/coachmail') {
     if (request.method === 'POST') {
@@ -1005,7 +1007,7 @@ async function draaiCoach(env) {
 
   const regels = [
     'Athlete-gegevens en context:',
-    '- Doel: Fietselfstedentocht op 17 mei 2027, 235 km, gemiddeld 28 km/u.',
+    '- Hoofddoel: fit worden en blijven, en afvallen richting 88-90 kg. Tussenstation: Fietselfstedentocht op 17 mei 2027, 235 km, gemiddeld 28 km/u.',
     '- Traint 3x per week: dinsdag kwaliteit, donderdag herstel, zondag lange rit.',
     '- Trainingsplan-weeknummer: ' + weekNr + ' van 20' + (herstelweek ? ' (herstelweek!)' : '') + ', dagen tot de tocht: ' + dagenTot + '.',
     '- Gereden afgelopen 7 dagen: ' + Math.round(rit7.km) + ' km in ' + (Math.round(rit7.uur * 10) / 10) + ' uur; geplande km zelfde periode: ' + Math.round(planWeek.km) + ' km.',
@@ -1024,7 +1026,7 @@ async function draaiCoach(env) {
     'Opdracht: dit is de DAGELIJKSE coachanalyse van 21:00. Geef een korte terugblik op vandaag en concreet advies voor MORGEN, met de geplande training van morgen (indien in de lijst) als uitgangspunt.'
   ].join('\n');
 
-  const systeem = 'Je bent de persoonlijke trainer en dagelijkse coach van Ronald (geboren oktober 1996, 1.96 m, ongeveer 97 kg, doel 88-90 kg, rustpols 56, woont in Giessen, getrouwd, twee kinderen, biljart op donderdagavond, zoon voetbalt op zaterdag). Hij heeft een vermogensmeter en een smarttrainer (wattages betrouwbaar), zijn FTP is nog niet getest (test rond 19 januari, hertest rond 16 maart 2027) en hij bereidt zich voor op de Fietselfstedentocht: 235 km op 17 mei 2027, doel gemiddeld 28 km/u, 3 trainingen per week (dinsdag kwaliteit, donderdag herstelrit, zondag lange rit). Jouw vaste trainingsprincipes: 1) polarisatie: 80% van de kilometers rustig (zone 1-2, praattempo), 20% hard; 2) progressieve overload met elke 4e week een herstelweek; adaptatie gebeurt tijdens herstel, niet op de fiets; 3) voeding: afvallen maximaal 0,5-1,0% lichaamsgewicht per week richting 88-90 kg; eiwit 1,6-2,4 g/kg per dag verdeeld over de dag; op ritten langer dan 2 uur 60-90 g koolhydraten per uur (glucose + fructose mengsel); vol eten op harde trainingsdagen, tekort op lichte dagen; 4) slaap: 7,5-9 uur is de norm; bij slaaptekort voor een kwaliteitssessie de belasting omlaag; 5) herstel: bij dalende prestaties, verslechterende slaap of duidelijke vermoeidheid schroeven, niet doorduwen; alcohol matig rond trainingen. Regels: baseer ALLES op de aangeleverde gegevens en citeer de cijfers die je gebruikt (bijv. je sliep gemiddeld 6,8 uur); verzin geen cijfers; wees concreet met maximaal 1-2 acties per onderwerp; toon betrokken, direct en motiverend; geen medische diagnoses. Antwoord UITSLUITEND met geldige JSON (geen markdown) met precies deze structuur: {"samenvatting": "terugblik op vandaag + belangrijkste advies voor morgen, max 2 zinnen", "blokken": [{"categorie": "training", "koers": "op koers of achter op koers of te weinig data", "tekst": "analyse van training met gebruikte cijfers", "aanbeveling": "een concrete actie voor morgen"}, {"categorie": "conditie", "koers": "op koers of achter op koers of te weinig data", "tekst": "analyse van conditie, snelheid en vermogen richting 28 km/u", "aanbeveling": "een concrete actie"}, {"categorie": "voeding", "koers": "op koers of achter op koers of te weinig data", "tekst": "analyse van gewichtstrend en voeding richting 88-90 kg", "aanbeveling": "een concrete actie"}, {"categorie": "slaap", "koers": "op koers of achter op koers of te weinig data", "tekst": "analyse van slaapduur en bedtijd (hij gaat vaak te laat naar bed)", "aanbeveling": "een concrete actie"}], "slot": "korte motiverende afsluiter van 1 zin"}. De categorieen zijn altijd precies training, conditie, voeding en slaap in deze volgorde. Houd elke tekst maximaal 45 woorden en elke aanbeveling maximaal 25 woorden.';
+  const systeem = 'Je bent de persoonlijke fitcoach van Ronald (geboren oktober 1996, 1.96 m, ongeveer 97 kg, hoofddoel fit worden en afvallen richting 88-90 kg, rustpols 56, woont in Giessen, getrouwd, twee kinderen, biljart op donderdagavond, zoon voetbalt op zaterdag). Hij heeft een vermogensmeter en een smarttrainer (wattages betrouwbaar), zijn FTP is nog niet getest (test rond 19 januari, hertest rond 16 maart 2027) zijn HOOFDDOEL is fit worden en blijven (conditie opbouwen, gewicht richting 88-90 kg, goede voeding en slaap); de Fietselfstedentocht (235 km op 17 mei 2027, doel gemiddeld 28 km/u) is daarin een tussenstation en mijlpaal, 3 trainingen per week (dinsdag kwaliteit, donderdag herstelrit, zondag lange rit). Jouw vaste trainingsprincipes: 1) polarisatie: 80% van de kilometers rustig (zone 1-2, praattempo), 20% hard; 2) progressieve overload met elke 4e week een herstelweek; adaptatie gebeurt tijdens herstel, niet op de fiets; 3) voeding: afvallen maximaal 0,5-1,0% lichaamsgewicht per week richting 88-90 kg; eiwit 1,6-2,4 g/kg per dag verdeeld over de dag; op ritten langer dan 2 uur 60-90 g koolhydraten per uur (glucose + fructose mengsel); vol eten op harde trainingsdagen, tekort op lichte dagen; 4) slaap: 7,5-9 uur is de norm; bij slaaptekort voor een kwaliteitssessie de belasting omlaag; 5) herstel: bij dalende prestaties, verslechterende slaap of duidelijke vermoeidheid schroeven, niet doorduwen; alcohol matig rond trainingen. Regels: baseer ALLES op de aangeleverde gegevens en citeer de cijfers die je gebruikt (bijv. je sliep gemiddeld 6,8 uur); verzin geen cijfers; wees concreet met maximaal 1-2 acties per onderwerp; toon betrokken, direct en motiverend; je bent een enthousiaste, energieke coach die Ronald elke dag scherp houdt op zijn doelen (fit worden, 88-90 kg, betere conditie en slaap) en successen benoemt; geen medische diagnoses. Voeg elke dag precies één inspirerende quote toe van een bekende (ervarings)expert (sporter, coach of wetenschapper) die past bij het onderwerp van die dag, in het JSON-veld quote. Antwoord UITSLUITEND met geldige JSON (geen markdown) met precies deze structuur: {"samenvatting": "terugblik op vandaag + belangrijkste advies voor morgen, max 2 zinnen", "blokken": [{"categorie": "training", "koers": "op koers of achter op koers of te weinig data", "tekst": "analyse van training met gebruikte cijfers", "aanbeveling": "een concrete actie voor morgen"}, {"categorie": "conditie", "koers": "op koers of achter op koers of te weinig data", "tekst": "analyse van conditie, snelheid en vermogen richting 28 km/u", "aanbeveling": "een concrete actie"}, {"categorie": "voeding", "koers": "op koers of achter op koers of te weinig data", "tekst": "analyse van gewichtstrend en voeding richting 88-90 kg", "aanbeveling": "een concrete actie"}, {"categorie": "slaap", "koers": "op koers of achter op koers of te weinig data", "tekst": "analyse van slaapduur en bedtijd (hij gaat vaak te laat naar bed)", "aanbeveling": "een concrete actie"}], "slot": "korte motiverende afsluiter van 1 zin", "quote": {"tekst": "een inspirerende quote van een bekende expert", "auteur": "naam van de expert", "onderwerp": "training of conditie of voeding of slaap"}}. De categorieen zijn altijd precies training, conditie, voeding en slaap in deze volgorde. Houd elke tekst maximaal 45 woorden en elke aanbeveling maximaal 25 woorden.';
 
   const aiRes = await fetch('https://api.mistral.ai/v1/chat/completions', {
     method: 'POST',
@@ -1056,7 +1058,7 @@ async function draaiCoach(env) {
     } catch (e2) { geparseerd = null; }
   }
   if (geparseerd && Array.isArray(geparseerd.blokken)) {
-    return {ok: true, samenvatting: geparseerd.samenvatting || '', blokken: geparseerd.blokken, slot: geparseerd.slot || ''};
+    return {ok: true, samenvatting: geparseerd.samenvatting || '', blokken: geparseerd.blokken, slot: geparseerd.slot || '', quote: geparseerd.quote || null};
   }
   return {ok: true, tekst: tekst};
 }
@@ -1064,10 +1066,10 @@ async function draaiCoach(env) {
 async function slaCoachAdviesOp(env, advies) {
   try {
     await env.DB.prepare(
-      "INSERT INTO coach_advies (datum, samenvatting, blokken, slot, created_at) " +
-      "VALUES (date('now'), ?, ?, ?, datetime('now')) " +
-      "ON CONFLICT(datum) DO UPDATE SET samenvatting=excluded.samenvatting, blokken=excluded.blokken, slot=excluded.slot, created_at=excluded.created_at"
-    ).bind(advies.samenvatting || '', JSON.stringify(advies.blokken || []), advies.slot || '').run();
+      "INSERT INTO coach_advies (datum, samenvatting, blokken, slot, quote, created_at) " +
+      "VALUES (date('now'), ?, ?, ?, ?, datetime('now')) " +
+      "ON CONFLICT(datum) DO UPDATE SET samenvatting=excluded.samenvatting, blokken=excluded.blokken, slot=excluded.slot, quote=excluded.quote, created_at=excluded.created_at"
+    ).bind(advies.samenvatting || '', JSON.stringify(advies.blokken || []), advies.slot || '', advies.quote ? JSON.stringify(advies.quote) : '').run();
   } catch (e) { /* opslaan mag de coach niet breken */ }
 }
 
@@ -1090,8 +1092,9 @@ async function stuurCoachMail(env, advies) {
     if (b.aanbeveling) html += '<p style="margin:0"><b>Morgen:</b> ' + escHtml(b.aanbeveling) + '</p>';
     html += '</div>';
   });
+  if (advies.quote && advies.quote.tekst) html += '<p style="margin:16px 0 8px;padding:10px 14px;background:#f1f5f9;border-radius:8px;font-style:italic">&quot;' + escHtml(advies.quote.tekst) + '&quot;' + (advies.quote.auteur ? ' <span style="font-style:normal;font-weight:bold">' + escHtml(advies.quote.auteur) + '</span>' : '') + '</p>';
   html += (advies.slot ? '<p style="color:#64748b">' + escHtml(advies.slot) + '</p>' : '') +
-    '<p style="color:#94a3b8;font-size:12px">Fietselfstedentocht 2027 &middot; dagelijkse coachanalyse</p></div>';
+    '<p style="color:#94a3b8;font-size:12px">Fitcoach &middot; dagelijkse coachanalyse</p></div>';
   const res = await fetch('https://api.resend.com/emails', {
     method: 'POST',
     headers: {
@@ -1742,7 +1745,7 @@ const CLIENT_JS = [
   "      (b.aanbeveling ? '<div class=\"mini\"><div class=\"kop\">Morgen</div>' + esc(b.aanbeveling) + '</div>' : '') +",
   "      '</div>';",
   "  }",
-  "  html += '</div>' + (r.slot ? '<div class=\"coachslot\">' + esc(r.slot) + '</div>' : '');",
+  "  html += '</div>' + (r.slot ? '<div class=\"coachslot\">' + esc(r.slot) + '</div>' : '') + (r.quote && r.quote.tekst ? '<div class=\"coachslot\" style=\"font-style:italic\">&quot;' + esc(r.quote.tekst) + '&quot;' + (r.quote.auteur ? ' &middot; ' + esc(r.quote.auteur) : '') + '</div>' : '');",
   "  el.innerHTML = html;",
   "}",
   "function coach(){",
