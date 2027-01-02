@@ -1,4 +1,3 @@
-// Fietselfstedentocht-dashboard — Cloudflare Worker
 // Dashboard met cijfers, trends, categorieblokken (training, conditie,
 // gewicht, slaap), AI-coach, Strava-sync en opgevouwen detaillijsten.
 
@@ -1082,7 +1081,7 @@ async function stuurCoachMail(env, advies) {
   const namen = {training: 'Training', conditie: 'Conditie', voeding: 'Voeding', slaap: 'Slaap'};
   const kleuren = {training: '#2563eb', conditie: '#16a34a', voeding: '#9333ea', slaap: '#ea580c'};
   let html = '<div style="font-family:-apple-system,Arial,sans-serif;max-width:600px;margin:0 auto;color:#1e293b">';
-  html += '<h2 style="color:#2563eb">Coachanalyse</h2><p style="font-size:16px"><b>' + escHtml(advies.samenvatting || '') + '</b></p>';
+  html += '<p style="font-size:16px"><b>' + escHtml(advies.samenvatting || '') + '</b></p>';
   (advies.blokken || []).forEach(function(b) {
     const cat = (b.categorie || '').toLowerCase();
     html += '<div style="border-left:4px solid ' + (kleuren[cat] || '#2563eb') + ';padding:10px 14px;margin:12px 0;background:#f8fafc;border-radius:8px">';
@@ -1100,9 +1099,9 @@ async function stuurCoachMail(env, advies) {
       'Authorization': 'Bearer ' + env.RESEND_API_KEY
     },
     body: JSON.stringify({
-      from: env.COACH_MAIL_FROM || 'Fietselfstedentocht-coach <onboarding@resend.dev>',
+      from: env.COACH_MAIL_FROM || 'Fitcoach <onboarding@resend.dev>',
       to: adressen,
-      subject: 'Coach-advis voor morgen',
+      subject: 'Coach advies ' + new Intl.DateTimeFormat('nl-NL', {timeZone: 'Europe/Amsterdam', day: 'numeric', month: 'long', year: 'numeric'}).format(new Date()),
       html: html
     })
   });
